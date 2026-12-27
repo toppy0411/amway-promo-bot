@@ -91,7 +91,7 @@ def analyze_promos_with_gemini(subject, images):
 ตอบเป็นภาษาไทย กระชับ ไม่เกิน 3,500 ตัวอักษร
 """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[prompt] + images,
     )
     return response.text
