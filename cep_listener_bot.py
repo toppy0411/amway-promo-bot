@@ -921,4 +921,3 @@ async def cmd_batch(ctx: commands.Context, batch_id: int):
 
 if __name__ == "__main__":
     bot.run(DISCORD_BOT_TOKEN)
-    
