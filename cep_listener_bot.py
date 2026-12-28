@@ -28,7 +28,8 @@ genai_client = genai.Client(api_key=GEMINI_API_KEY)
 class BatchQueue:
     texts: list[str] = field(default_factory=list)
     topic: str = "CEP Batch"
-    speakers: list[dict] = field(default_factory=list)
+    nickname: str = ""
+    role: str = ""
     processing: bool = False
 
 
@@ -39,6 +40,12 @@ def get_queue(channel_id: int) -> BatchQueue:
     if channel_id not in queues:
         queues[channel_id] = BatchQueue()
     return queues[channel_id]
+
+
+def build_speakers(q: BatchQueue) -> list[dict]:
+    if q.nickname or q.role:
+        return [{"nickname": q.nickname.strip(), "role": q.role.strip()}]
+    return []
 
 
 def init_db():
@@ -214,6 +221,7 @@ class ApproveBatchView(discord.ui.View):
             combined_text = "\n\n---\n\n".join(
                 f"[เท็กซ์ที่ {i + 1}]\n{t}" for i, t in enumerate(q.texts)
             )
+            preset_speakers = build_speakers(q)
             prompt = f"""
 แยกและสรุปข้อความ CEP ต่อไปนี้เป็น JSON เท่านั้น:
 {{
@@ -224,6 +232,7 @@ class ApproveBatchView(discord.ui.View):
 }}
 
 หัวข้อตั้งต้น: {q.topic}
+ผู้พูดตั้งต้น: {json.dumps(preset_speakers, ensure_ascii=False)}
 ข้อความรวม:
 {combined_text[:28000]}
 """
@@ -236,7 +245,17 @@ class ApproveBatchView(discord.ui.View):
             topic = (data.get("topic") or q.topic).strip()
             summary = (data.get("summary") or "").strip()
             hooks = (data.get("hooks") or [])[:3]
-            speakers = q.speakers or (data.get("speakers") or [])
+
+            ai_speakers = data.get("speakers") or []
+            ai_first = ai_speakers[0] if ai_speakers else {}
+            speakers = build_speakers(q)
+            if speakers:
+                if not speakers[0]["nickname"] and ai_first.get("nickname"):
+                    speakers[0]["nickname"] = str(ai_first["nickname"]).strip()
+                if not speakers[0]["role"] and ai_first.get("role"):
+                    speakers[0]["role"] = str(ai_first["role"]).strip()
+            else:
+                speakers = ai_speakers
 
             slide_html = build_slides_html(topic, speakers, summary, hooks)
             poster_png = generate_poster_bytes(topic, summary, hooks)
@@ -340,34 +359,43 @@ async def on_message(message: discord.Message):
             await message.reply("ใส่ข้อความต่อท้าย `!add`, แนบ `.txt` หรือ Reply ข้อความเท็กซ์ครับ")
             return
         q.texts.append(text)
-        await message.reply(f"รับเท็กซ์เข้าคิวแล้ว (รวม **{len(q.texts)}** ชุด | หัวข้อปัจจุบัน: `{q.topic}`)")
+        await message.reply(f"รับเท็กซ์เข้าคิวแล้ว (รวม **{len(q.texts)}** ชุด | หัวข้อ: `{q.topic}`)")
         return
 
-    if content.startswith("!batch"):
+    if content.startswith("!topic"):
         if q.processing:
             await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
             return
-        raw_meta = content.removeprefix("!batch").strip()
-        if not raw_meta:
-            await message.reply("ใส่หัวข้อหลัง `!batch` เช่น `!batch หัวข้อ | ชื่อเล่น:ตำแหน่ง`")
+        val = content.removeprefix("!topic").strip()
+        if not val:
+            await message.reply("ใส่หัวข้อต่อท้าย เช่น `!topic INSPIRE 2025.05.04`")
             return
-        parts = [p.strip() for p in raw_meta.split("|", 1)]
-        if parts[0]:
-            q.topic = parts[0]
-        if len(parts) == 2 and parts[1]:
-            speakers = []
-            for entry in parts[1].split(","):
-                if ":" in entry:
-                    nick, role = entry.split(":", 1)
-                    speakers.append({"nickname": nick.strip(), "role": role.strip()})
-                elif entry.strip():
-                    speakers.append({"nickname": entry.strip(), "role": ""})
-            q.speakers = speakers
+        q.topic = val
+        await message.reply(f"ตั้งหัวข้อเป็น: **{q.topic}**")
+        return
 
-        await message.reply(
-            f"ตั้งค่า Batch แล้ว: **{q.topic}** | ผู้พูด: **{format_speakers(q.speakers)}** "
-            f"(เท็กซ์ในคิวตอนนี้: **{len(q.texts)}** ชุด — พิมพ์ `!approve` เมื่อพร้อม)"
-        )
+    if content.startswith("!name"):
+        if q.processing:
+            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
+            return
+        val = content.removeprefix("!name").strip()
+        if not val:
+            await message.reply("ใส่ชื่อเล่นต่อท้าย เช่น `!name ปาย`")
+            return
+        q.nickname = val
+        await message.reply(f"ตั้งชื่อเล่นเป็น: **{q.nickname}**")
+        return
+
+    if content.startswith("!role"):
+        if q.processing:
+            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
+            return
+        val = content.removeprefix("!role").strip()
+        if not val:
+            await message.reply("ใส่ตำแหน่งต่อท้าย เช่น `!role Founder Platinum`")
+            return
+        q.role = val
+        await message.reply(f"ตั้งตำแหน่งเป็น: **{q.role}**")
         return
 
     if content.startswith("!approve"):
@@ -378,9 +406,10 @@ async def on_message(message: discord.Message):
             await message.reply("ยังไม่มีเท็กซ์ในคิว ให้ส่ง `!add <เท็กซ์>` อย่างน้อย 1 ครั้งก่อนครับ")
             return
 
+        speakers = build_speakers(q)
         view = ApproveBatchView(message.channel.id, message)
         await message.reply(
-            f"พร้อมประมวลผล **{q.topic}** | ผู้พูด: **{format_speakers(q.speakers)}** "
+            f"พร้อมประมวลผล **{q.topic}** | ผู้พูด: **{format_speakers(speakers)}** "
             f"(จำนวน **{len(q.texts)}** เท็กซ์) กดปุ่มเพื่อยืนยัน:",
             view=view,
         )
