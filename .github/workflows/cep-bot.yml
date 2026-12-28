@@ -1,0 +1,30 @@
+name: Amway CEP to Discord
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 2 * * 1,4" # ทุกวันจันทร์และพฤหัสบดี เวลา 09:00 น. (UTC+7)
+
+jobs:
+  run-cep-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run CEP bot
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CEP_WEBHOOK_URL: ${{ secrets.CEP_WEBHOOK_URL }}
+          GMAIL_TOKEN_JSON: ${{ secrets.GMAIL_TOKEN_JSON }}
+          CEP_COOKIE: ${{ secrets.CEP_COOKIE }}
+          CEP_ATTACH_FILES: "assets/cep_promo_1.png,assets/cep_promo_2.png"
+        run: python cep_bot.py
