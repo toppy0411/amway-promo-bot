@@ -121,7 +121,6 @@ def init_db() -> None:
         if "month" not in cols:
             conn.execute("ALTER TABLE cep_batches ADD COLUMN month INTEGER")
 
-        # Backfill year/month อัตโนมัติสำหรับแถวเก่าที่ยังเป็น NULL
         conn.execute(
             """
             UPDATE cep_batches
@@ -738,7 +737,7 @@ class ApproveView(discord.ui.View):
             user_link_queues[self.uid] = []
             note = " (ข้ามรูปภาพชั่วคราวเพราะโควตา/โหลด)" if pkg["img_error"] else ""
             await interaction.followup.send(
-                clean_discord_text(f"ส่งผลลัพธ์เข้า #cep-output แล้ว (#{archive_id} | {year}-{month:02d}){note}", 1800)
+                clean_discord_text(f"ส่งผลลัพธ์เข้า #output แล้ว (#{archive_id} | {year}-{month:02d}){note}", 1800)
             )
 
         except Exception as e:
