@@ -22,15 +22,17 @@ TEXT_MODEL = os.environ.get("CEP_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
 IMAGE_MODEL = os.environ.get("CEP_IMAGE_MODEL", "gemini-2.5-flash-image").strip()
 DB_PATH = os.environ.get("CEP_DB_PATH", "data/cep_archive.db").strip()
 
-MAX_DISCORD_LEN = 1900
 MAX_INPUT_CHARS = 35000
 
 
-def truncate_text(text: str, limit: int = MAX_DISCORD_LEN) -> str:
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..."
+def clean_discord_text(text: str, limit: int = 1800) -> str:
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text or "")
+    cleaned = cleaned.replace(":-|", " — ").replace("`", "'")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 3] + "..."
 
 
 def slugify(text: str) -> str:
@@ -114,6 +116,7 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
 
     prompt = f"""
 คุณเป็นผู้ช่วยสรุปคอนเทนต์ CEP ของทีม Amway / Nutrilite โทนทันสมัย อ่านง่าย เหมาะกับ Gen Z
+ใช้ภาษาไทยล้วนเท่านั้น ห้ามปนภาษาอื่นหรือสัญลักษณ์ตาราง ASCII เช่น :-|
 หัวข้อ: {topic or "CEP Batch"}
 ผู้พูด/ชื่อเล่น: {speaker_name or "-"}
 ตำแหน่ง: {role or "-"}
@@ -144,7 +147,8 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
             "summary": raw_out[:1200] or "สรุปไม่สำเร็จ",
             "hooks": ["เปิดคลิปนี้ก่อนตัดสินใจ", "สรุปจุดสำคัญที่หลายคนพลาด", "เก็บคีย์นี้ไปใช้ต่อได้ทันที"],
             "slide_title": topic or "CEP Summary",
-            "slide_bullets": [line.strip("-• ") for line in raw_out.splitlines() if line.strip()][:4] or ["ดูรายละเอียดในสรุป"],
+            "slide_bullets": [line.strip("-• ") for line in raw_out.splitlines() if line.strip()][:4]
+            or ["ดูรายละเอียดในสรุป"],
         }
 
     poster_bytes: Optional[bytes] = None
@@ -174,16 +178,17 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
             if poster_bytes:
                 break
     except Exception as e:
-        img_error = truncate_text(str(e), 300)
+        img_error = clean_discord_text(str(e), 300)
         print(f"[Poster skipped] {img_error}")
 
-    bullets_html = "".join(f"<li>{b}</li>" for b in (data.get("slide_bullets") or []))
-    hooks_html = "".join(f"<li>{h}</li>" for h in (data.get("hooks") or []))
+    slide_title = clean_discord_text(str(data.get("slide_title") or topic), 120)
+    bullets_html = "".join(f"<li>{clean_discord_text(str(b), 240)}</li>" for b in (data.get("slide_bullets") or []))
+    hooks_html = "".join(f"<li>{clean_discord_text(str(h), 240)}</li>" for h in (data.get("hooks") or []))
     slide_html = f"""<!doctype html>
 <html lang="th">
 <head>
 <meta charset="utf-8">
-<title>{data.get("slide_title", topic)}</title>
+<title>{slide_title}</title>
 <style>
   body {{ font-family: sans-serif; background: #0f172a; color: #f8fafc; padding: 40px; }}
   .card {{ max-width: 900px; margin: 0 auto; background: #1e293b; border-radius: 16px; padding: 32px; }}
@@ -194,8 +199,8 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
 </head>
 <body>
   <div class="card">
-    <h1>{data.get("slide_title", topic)}</h1>
-    <div class="meta">ผู้พูด: {speaker_name or "-"} | ตำแหน่ง: {role or "-"}</div>
+    <h1>{slide_title}</h1>
+    <div class="meta">ผู้พูด: {clean_discord_text(speaker_name or '-', 80)} | ตำแหน่ง: {clean_discord_text(role or '-', 80)}</div>
     <h2>ประเด็นสำคัญ</h2>
     <ul>{bullets_html}</ul>
     <h2>ฮุคชวนดู</h2>
@@ -206,10 +211,10 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
 """
 
     hooks_list = data.get("hooks") or []
-    hooks_text = "\n".join(f"{i + 1}. {h}" for i, h in enumerate(hooks_list))
+    hooks_text = "\n".join(f"{i + 1}. {clean_discord_text(str(h), 260)}" for i, h in enumerate(hooks_list))
     return {
-        "summary": truncate_text(data.get("summary", ""), 1500),
-        "hooks": truncate_text(hooks_text, 1000),
+        "summary": clean_discord_text(str(data.get("summary", "")), 1600),
+        "hooks": clean_discord_text(hooks_text, 950),
         "poster_bytes": poster_bytes,
         "img_error": img_error,
         "slide_html": slide_html,
@@ -252,9 +257,9 @@ class ApproveView(discord.ui.View):
         meta = get_meta(self.uid)
         queue = user_queues.get(self.uid) or []
 
-        topic = (meta.get("topic") or "").strip() or "CEP Batch"
-        speaker_name = (meta.get("name") or "").strip()
-        role = (meta.get("role") or "").strip()
+        topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
+        speaker_name = clean_discord_text((meta.get("name") or "").strip(), 80)
+        role = clean_discord_text((meta.get("role") or "").strip(), 80)
 
         raw_parts = list(queue)
         if not raw_parts:
@@ -281,13 +286,22 @@ class ApproveView(discord.ui.View):
             )
 
             out_ch = bot.get_channel(CEP_OUTPUT_CHANNEL_ID) or await bot.fetch_channel(CEP_OUTPUT_CHANNEL_ID)
-            header = (
-                f"**CEP #{archive_id}: {topic}**\n"
-                f"ผู้พูด: `{speaker_name or '-'}` | ตำแหน่ง: `{role or '-'}`\n\n"
-                f"**สรุป:**\n{pkg['summary']}\n\n"
-                f"**ฮุคชวนดู 3 ข้อ:**\n{pkg['hooks']}"
+            embed = discord.Embed(
+                title=clean_discord_text(f"CEP #{archive_id}: {topic}", 240),
+                description=clean_discord_text(pkg["summary"], 1800) or "-",
+                color=0x1E88E5,
             )
-            await out_ch.send(truncate_text(header, 1950))
+            embed.add_field(
+                name="ผู้พูด / ตำแหน่ง",
+                value=clean_discord_text(f"{speaker_name or '-'} | {role or '-'}", 256) or "-",
+                inline=False,
+            )
+            embed.add_field(
+                name="ฮุคชวนดู 3 ข้อ",
+                value=clean_discord_text(pkg["hooks"], 1000) or "-",
+                inline=False,
+            )
+            await out_ch.send(embed=embed)
 
             slug = slugify(topic)
             files = [discord.File(io.BytesIO(pkg["slide_html"].encode("utf-8")), filename=f"{slug}_slides.html")]
@@ -297,11 +311,11 @@ class ApproveView(discord.ui.View):
 
             user_queues[self.uid] = []
             note = " (ข้ามรูปภาพชั่วคราวเพราะโควตา/โหลด)" if pkg["img_error"] else ""
-            await interaction.followup.send(truncate_text(f"ส่งผลลัพธ์เข้า `#cep-output` แล้ว (#{archive_id}){note}", 1800))
+            await interaction.followup.send(clean_discord_text(f"ส่งผลลัพธ์เข้า #cep-output แล้ว (#{archive_id}){note}", 1800))
 
         except Exception as e:
-            err_text = truncate_text(str(e), 1700)
-            await interaction.followup.send(f"ประมวลผลไม่สำเร็จ: `{err_text}`")
+            err_text = clean_discord_text(str(e), 1700)
+            await interaction.followup.send(f"ประมวลผลไม่สำเร็จ: {err_text}")
 
     @discord.ui.button(label="ล้างคิว", style=discord.ButtonStyle.danger)
     async def clear_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -330,7 +344,7 @@ async def cmd_add(ctx: commands.Context, *, text: str = ""):
         data = await att.read()
         chunks.append(data.decode("utf-8", errors="ignore"))
     if not chunks:
-        await ctx.reply("แนบไฟล์ `.txt` หรือพิมพ์ข้อความหลัง `!add` ด้วยครับ")
+        await ctx.reply("แนบไฟล์ .txt หรือพิมพ์ข้อความหลัง !add ด้วยครับ")
         return
     q = user_queues.setdefault(ctx.author.id, [])
     q.extend(chunks)
@@ -341,24 +355,27 @@ async def cmd_add(ctx: commands.Context, *, text: str = ""):
 async def cmd_topic(ctx: commands.Context, *, value: str):
     if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
-    get_meta(ctx.author.id)["topic"] = value.strip()
-    await ctx.reply(f"ตั้งหัวข้อ: `{value.strip()}`")
+    cleaned = clean_discord_text(value, 120)
+    get_meta(ctx.author.id)["topic"] = cleaned
+    await ctx.reply(f"ตั้งหัวข้อ: {cleaned}")
 
 
 @bot.command(name="name")
 async def cmd_name(ctx: commands.Context, *, value: str):
     if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
-    get_meta(ctx.author.id)["name"] = value.strip()
-    await ctx.reply(f"ตั้งชื่อผู้พูด: `{value.strip()}`")
+    cleaned = clean_discord_text(value, 80)
+    get_meta(ctx.author.id)["name"] = cleaned
+    await ctx.reply(f"ตั้งชื่อผู้พูด: {cleaned}")
 
 
 @bot.command(name="role")
 async def cmd_role(ctx: commands.Context, *, value: str):
     if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
-    get_meta(ctx.author.id)["role"] = value.strip()
-    await ctx.reply(f"ตั้งตำแหน่ง: `{value.strip()}`")
+    cleaned = clean_discord_text(value, 80)
+    get_meta(ctx.author.id)["role"] = cleaned
+    await ctx.reply(f"ตั้งตำแหน่ง: {cleaned}")
 
 
 @bot.command(name="approve")
@@ -367,22 +384,22 @@ async def cmd_approve(ctx: commands.Context):
         return
     meta = get_meta(ctx.author.id)
     count = len(user_queues.get(ctx.author.id) or [])
-    topic = (meta.get("topic") or "").strip() or "CEP Batch"
-    name = (meta.get("name") or "").strip() or "-"
-    role = (meta.get("role") or "").strip() or "-"
+    topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
+    name = clean_discord_text((meta.get("name") or "").strip() or "-", 80)
+    role = clean_discord_text((meta.get("role") or "").strip() or "-", 80)
     mode_note = " (พร้อมประมวลผล)" if has_any_input(ctx.author.id) else " (โหมดค่าเริ่มต้น — กด Approve ได้เลย)"
-    summary_line = f"**{topic}** | `{name}` ({role}) — คิว `{count}` รายการ{mode_note}"
-    await ctx.reply(truncate_text(summary_line, 1800), view=ApproveView(ctx.author.id))
+    summary_line = f"{topic} | {name} ({role}) — คิว {count} รายการ{mode_note}"
+    await ctx.reply(clean_discord_text(summary_line, 1800), view=ApproveView(ctx.author.id))
 
 
 @bot.command(name="find")
 async def cmd_find(ctx: commands.Context, *, keyword: str):
     rows = await asyncio.to_thread(search_archive, keyword, 5)
     if not rows:
-        await ctx.reply(f"ไม่พบประวัติที่ตรงกับ `{keyword}`")
+        await ctx.reply(f"ไม่พบประวัติที่ตรงกับ {clean_discord_text(keyword, 80)}")
         return
-    lines = [f"#{r[0]} | **{r[1]}** | {r[2] or '-'} ({r[3] or '-'}) [{r[5]}]" for r in rows]
-    await ctx.reply(truncate_text("\n".join(lines), 1900))
+    lines = [f"#{r[0]} | {r[1]} | {r[2] or '-'} ({r[3] or '-'}) [{r[5]}]" for r in rows]
+    await ctx.reply(clean_discord_text("\n".join(lines), 1900))
 
 
 if __name__ == "__main__":
