@@ -892,4 +892,33 @@ async def cmd_topic_find(ctx: commands.Context, *, topic_query: str):
 async def cmd_batch(ctx: commands.Context, batch_id: int):
     batch, img_paths, links = await asyncio.to_thread(get_batch_detail, batch_id)
     if not batch:
-        await ctx.reply(f"ไม่พบ Batch #{batch_id
+        await ctx.reply(f"ไม่พบ Batch #{batch_id}")
+        return
+
+    bid, topic, spk, role, summary, hooks, poster_path, created_at = batch
+    links_txt = "\n".join(f"- {u}" for u in links) if links else "-"
+    msg = (
+        f"Batch #{bid}: {clean_discord_text(topic or '-', 120)}\n"
+        f"ผู้พูด: {spk or '-'} / ตำแหน่ง: {role or '-'} / วันที่: {created_at}\n\n"
+        f"สรุป:\n{clean_discord_text(summary or '-', 1100)}\n\n"
+        f"ฮุค:\n{clean_discord_text(hooks or '-', 500)}\n\n"
+        f"ลิงก์:\n{clean_discord_text(links_txt, 500)}"
+    )
+    await send_chunked_reply(ctx, msg)
+
+    files = []
+    if poster_path and os.path.isfile(poster_path):
+        files.append(discord.File(poster_path, filename=f"batch_{bid}_poster.png"))
+    for idx, p in enumerate(img_paths[:4]):
+        if os.path.isfile(p):
+            ext = os.path.splitext(p)[1] or ".png"
+            files.append(discord.File(p, filename=f"batch_{bid}_ref_{idx + 1}{ext}"))
+    if files:
+        await ctx.reply(content=f"ไฟล์ที่เก็บไว้ของ Batch #{bid}", files=files[:5])
+    else:
+        await ctx.reply(f"Batch #{bid} ยังไม่มีไฟล์รูปหรือโปสเตอร์ที่บันทึกไว้ในดิสก์ครับ")
+
+
+if __name__ == "__main__":
+    bot.run(DISCORD_BOT_TOKEN)
+    
