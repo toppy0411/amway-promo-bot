@@ -3,26 +3,20 @@ import json
 import os
 import requests
 from bs4 import BeautifulSoup
-from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 CEP_WEBHOOK_URL = os.environ["CEP_WEBHOOK_URL"]
 GMAIL_TOKEN_JSON = os.environ.get("GMAIL_TOKEN_JSON")
-CEP_COOKIE = os.environ.get("CEP_COOKIE", "").strip()
-ATTACH_FILES = [
-    p.strip()
-    for p in os.environ.get("CEP_ATTACH_FILES", "").split(",")
-    if p.strip()
-]
+CEP_QUERY = os.environ.get("CEP_QUERY", 'label:CEP "CEP6912_8405"')
+MANIFEST_PATH = os.environ.get("CEP_MANIFEST_PATH", "assets/cep_manifest.json")
+STATE_PATH = os.environ.get("CEP_STATE_PATH", "state/sent_cep.json")
 
 
 def get_gmail_service():
     scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
     if GMAIL_TOKEN_JSON:
-        info = json.loads(GMAIL_TOKEN_JSON)
-        creds = Credentials.from_authorized_user_info(info, scopes)
+        creds = Credentials.from_authorized_user_info(json.loads(GMAIL_TOKEN_JSON), scopes)
     else:
         creds = Credentials.from_authorized_user_file("token.json", scopes)
     return build("gmail", "v1", credentials=creds)
@@ -35,10 +29,9 @@ def extract_html_body(payload):
             if mime == "text/html":
                 data = part["body"].get("data", "")
                 return base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
-            if "parts" in part:
-                nested = extract_html_body(part)
-                if nested:
-                    return nested
+            nested = extract_html_body(part)
+            if nested:
+                return nested
     elif payload.get("mimeType") == "text/html":
         data = payload["body"].get("data", "")
         return base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
@@ -46,158 +39,119 @@ def extract_html_body(payload):
 
 
 def get_latest_cep_email(service):
-    query = "label:CEP"
-    res = service.users().messages().list(userId="me", q=query, maxResults=1).execute()
-    messages = res.get("messages", [])
-    if not messages:
-        return None, None
+    res = service.users().messages().list(userId="me", q=CEP_QUERY, maxResults=1).execute()
+    msgs = res.get("messages", [])
+    if not msgs:
+        return None, None, []
 
-    msg_id = messages[0]["id"]
+    msg_id = msgs[0]["id"]
     msg = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
     headers = msg["payload"].get("headers", [])
     subject = next((h["value"] for h in headers if h["name"] == "Subject"), "อัปเดต CEP")
-    html_body = extract_html_body(msg["payload"])
-    return subject, html_body
+    html = extract_html_body(msg["payload"])
+    soup = BeautifulSoup(html, "html.parser")
 
-
-def extract_cep_links(html_body, max_links=8):
-    soup = BeautifulSoup(html_body, "html.parser")
-    links = []
-    seen = set()
-    skip_tokens = [
-        "unsubscribe",
-        "privacy",
-        "mailto:",
-        "facebook.com",
-        "instagram.com",
-        "line.me",
-    ]
+    urls, seen = [], set()
+    skip_tokens = ["unsubscribe", "privacy", "mailto:", "facebook.com", "instagram.com", "line.me"]
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if not href.startswith("http"):
             continue
-        if any(skip in href.lower() for skip in skip_tokens):
+        if any(k in href.lower() for k in skip_tokens):
             continue
-        label = a.get_text(" ", strip=True) or "เปิดลิงก์ CEP"
         if href not in seen:
             seen.add(href)
-            links.append((label, href))
-        if len(links) >= max_links:
-            break
-    return links
+            urls.append(href)
+    return msg_id, subject, urls
 
 
-def fetch_link_preview(url, max_chars=2500):
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
-    }
-    if CEP_COOKIE:
-        headers["Cookie"] = CEP_COOKIE
-
-    try:
-        r = requests.get(url, headers=headers, timeout=15, allow_redirects=True)
-        if r.status_code in (401, 403):
-            return f"[ต้องล็อกอินหรือต่ออายุ CEP_COOKIE: HTTP {r.status_code}]"
-        if r.status_code != 200:
-            return f"[เปิดไม่ได้: HTTP {r.status_code}]"
-
-        lower_html = r.text.lower()
-        if ("sign in" in lower_html or "login" in lower_html) and len(r.text) < 4000:
-            return "[หน้าเว็บอาจติดหน้า Login / ต้องอัปเดต CEP_COOKIE]"
-
-        soup = BeautifulSoup(r.text, "html.parser")
-        for tag in soup(["script", "style", "noscript"]):
-            tag.decompose()
-        text = " ".join(soup.get_text(" ", strip=True).split())
-        return text[:max_chars] if text else "[หน้าเว็บไม่มีข้อความหรือใช้ JS เรนเดอร์]"
-    except Exception as e:
-        return f"[ดึงข้อมูลไม่สำเร็จ: {e}]"
+def load_sent_state():
+    if not os.path.isfile(STATE_PATH):
+        return {"sent_keys": []}
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
-def summarize_cep_with_gemini(subject, link_items):
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    context = "\n".join(
-        f"- ชื่อลิงก์: {label}\n  URL: {url}\n  เนื้อหาที่ดึงได้: {preview}\n"
-        for label, url, preview in link_items
-    )
-    prompt = f"""
-คุณคือผู้ช่วยสรุปคอนเทนต์และกลยุทธ์คลิปสำหรับทีม Amway / Nutrilite
-นี่คือข้อมูลจากอีเมล CEP หัวข้อ: "{subject}"
-
-{context}
-
-1. สรุปประเด็นสำคัญจากลิงก์ที่เปิดอ่านได้ (หากลิงก์ไหนติดล็อกอินหรือเปิดไม่ได้ ให้ระบุชัดๆ)
-2. คิด "ประโยคฮุคชวนกดเข้าไปดูลิงก์ CEP" 5 ประโยค สำหรับใส่ในทุกคลิป/แคปชันให้คนอยากคลิก
-3. รวมลิงก์ CEP ที่สำคัญไว้ท้ายสรุป
-
-ตอบเป็นภาษาไทย กระชับ อ่านจบใน Discord ได้ง่าย ไม่เกิน 3,500 ตัวอักษร
-"""
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
-    return response.text
+def save_sent_state(state):
+    os.makedirs(os.path.dirname(STATE_PATH) or ".", exist_ok=True)
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def send_to_discord(title, description, color=0x1E88E5, file_paths=None):
-    max_len = 3900
-    chunks = [description[i : i + max_len] for i in range(0, len(description), max_len)]
-    existing_files = [p for p in (file_paths or []) if os.path.isfile(p)]
+def post_text(content):
+    r = requests.post(CEP_WEBHOOK_URL, json={"content": content}, timeout=15)
+    r.raise_for_status()
 
-    for idx, chunk in enumerate(chunks):
-        chunk_title = title if idx == 0 else f"{title} (ต่อ {idx + 1})"
-        payload = {
-            "embeds": [
-                {
-                    "title": chunk_title,
-                    "description": chunk,
-                    "color": color,
-                }
-            ]
-        }
-        if idx == len(chunks) - 1 and existing_files:
-            files = {}
-            handles = []
-            try:
-                for i, path in enumerate(existing_files[:5]):
-                    fh = open(path, "rb")
-                    handles.append(fh)
-                    files[f"file{i}"] = (os.path.basename(path), fh)
-                r = requests.post(
-                    CEP_WEBHOOK_URL,
-                    data={"payload_json": json.dumps(payload)},
-                    files=files,
-                    timeout=30,
-                )
-            finally:
-                for fh in handles:
-                    fh.close()
-        else:
-            r = requests.post(CEP_WEBHOOK_URL, json=payload, timeout=15)
+
+def post_file(file_path, content=""):
+    with open(file_path, "rb") as fh:
+        payload = {"content": content} if content else {}
+        r = requests.post(
+            CEP_WEBHOOK_URL,
+            data={"payload_json": json.dumps(payload)},
+            files={"file": (os.path.basename(file_path), fh)},
+            timeout=30,
+        )
         r.raise_for_status()
+
+
+def send_cep_bundle(item):
+    title = item.get("title", "CEP")
+    url = item.get("youtube_url") or item.get("url") or ""
+    image_path = item.get("image_path", "")
+    benefits = item.get("benefits", [])[:3]
+    slide_path = item.get("slide_path", "")
+
+    # 1. ลิงก์เดียวโดดๆ ให้ก๊อปหรือเปิดฟังได้ทันที
+    if url:
+        post_text(url)
+
+    # 2. ภาพโปรโมทจาก NotebookLM
+    if image_path and os.path.isfile(image_path):
+        post_file(image_path, content=f"ภาพโปรโมท: {title}")
+
+    # 3. ประโยคประโยชน์ในการฟัง 3 ข้อ (โทน Gen Z)
+    if benefits:
+        lines = "\n".join(f"{i + 1}. {b}" for i, b in enumerate(benefits))
+        post_text(f"**ประโยชน์ในการฟัง ({title})**\n{lines}")
+
+    # 4. สไลด์สรุปจาก NotebookLM
+    if slide_path and os.path.isfile(slide_path):
+        post_file(slide_path, content=f"สไลด์สรุป: {title}")
 
 
 def main():
     service = get_gmail_service()
-    subject, html_body = get_latest_cep_email(service)
-    if not html_body:
-        print("ไม่พบอีเมลหมวด CEP")
+    msg_id, subject, detected_urls = get_latest_cep_email(service)
+    print(f"CEP msg_id={msg_id} | subject={subject} | links={len(detected_urls)}")
+
+    state = load_sent_state()
+    sent_set = set(state.get("sent_keys", []))
+
+    if not os.path.isfile(MANIFEST_PATH):
+        for u in detected_urls:
+            key = f"{msg_id}:{u}"
+            if key not in sent_set:
+                post_text(u)
+                sent_set.add(key)
+        state["sent_keys"] = sorted(sent_set)
+        save_sent_state(state)
         return
 
-    links = extract_cep_links(html_body)
-    print(f"พบลิงก์ CEP {len(links)} รายการ จากอีเมล: {subject}")
-    if not links:
-        return
+    with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+        items = json.load(f)
 
-    link_items = [(label, url, fetch_link_preview(url)) for label, url in links]
-    summary = summarize_cep_with_gemini(subject, link_items)
-    send_to_discord(
-        f"🧠 CEP: {subject}",
-        summary,
-        color=0x1E88E5,
-        file_paths=ATTACH_FILES,
-    )
-    print("ส่งสรุป CEP เข้า Discord สำเร็จ!")
+    for item in items:
+        key = f"{msg_id or 'manifest'}:{item.get('title', '')}:{item.get('youtube_url', '')}"
+        if key in sent_set:
+            print(f"ข้ามรายการที่ส่งแล้ว: {item.get('title')}")
+            continue
+        send_cep_bundle(item)
+        sent_set.add(key)
+
+    state["sent_keys"] = sorted(sent_set)
+    save_sent_state(state)
+    print("ส่งชุด CEP เข้า #cep เรียบร้อยแล้ว!")
 
 
 if __name__ == "__main__":
