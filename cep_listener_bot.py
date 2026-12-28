@@ -11,6 +11,7 @@ import discord
 from discord.ext import commands
 from google import genai
 from google.genai import types
+from PIL import Image
 
 DISCORD_BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -23,6 +24,16 @@ IMAGE_MODEL = os.environ.get("CEP_IMAGE_MODEL", "gemini-2.5-flash-image").strip(
 DB_PATH = os.environ.get("CEP_DB_PATH", "data/cep_archive.db").strip()
 
 MAX_INPUT_CHARS = 35000
+MAX_REF_IMAGES = 4
+
+
+def get_data_dir() -> str:
+    parent = os.path.dirname(DB_PATH)
+    return parent if parent else "data"
+
+
+def get_images_root() -> str:
+    return os.path.join(get_data_dir(), "cep_images")
 
 
 def clean_discord_text(text: str, limit: int = 1800) -> str:
@@ -41,9 +52,8 @@ def slugify(text: str) -> str:
 
 
 def init_db() -> None:
-    parent = os.path.dirname(DB_PATH)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    os.makedirs(get_data_dir(), exist_ok=True)
+    os.makedirs(get_images_root(), exist_ok=True)
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             """
@@ -59,10 +69,28 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cep_batch_images (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER NOT NULL,
+                file_path TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         conn.commit()
 
 
-def save_archive(topic: str, speaker_name: str, role: str, raw_text: str, summary: str, hooks: str) -> int:
+def save_archive(
+    topic: str,
+    speaker_name: str,
+    role: str,
+    raw_text: str,
+    summary: str,
+    hooks: str,
+    ref_images: list[tuple[str, bytes]],
+) -> tuple[int, list[str]]:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
         cur = conn.execute(
@@ -72,8 +100,26 @@ def save_archive(topic: str, speaker_name: str, role: str, raw_text: str, summar
             """,
             (topic, speaker_name, role, raw_text[:MAX_INPUT_CHARS], summary, hooks),
         )
+        batch_id = int(cur.lastrowid)
+        saved_paths: list[str] = []
+
+        if ref_images:
+            batch_dir = os.path.join(get_images_root(), f"batch_{batch_id}")
+            os.makedirs(batch_dir, exist_ok=True)
+            for idx, (filename, data) in enumerate(ref_images):
+                ext = os.path.splitext(filename or "")[1].lower()
+                if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
+                    ext = ".png"
+                out_path = os.path.join(batch_dir, f"ref_{idx + 1}{ext}")
+                with open(out_path, "wb") as fh:
+                    fh.write(data)
+                saved_paths.append(out_path)
+                conn.execute(
+                    "INSERT INTO cep_batch_images (batch_id, file_path) VALUES (?, ?)",
+                    (batch_id, out_path),
+                )
         conn.commit()
-        return int(cur.lastrowid)
+        return batch_id, saved_paths
 
 
 def search_archive(keyword: str, limit: int = 5):
@@ -110,9 +156,28 @@ def call_gemini_with_retry(fn, retries: int = 3, base_delay: float = 2.0):
     raise last_err
 
 
-def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str) -> dict:
+def decode_pil_images(ref_images: list[tuple[str, bytes]]) -> list[Image.Image]:
+    pil_imgs: list[Image.Image] = []
+    for _, raw in ref_images[:MAX_REF_IMAGES]:
+        try:
+            img = Image.open(io.BytesIO(raw)).convert("RGB")
+            img.thumbnail((1280, 1280))
+            pil_imgs.append(img)
+        except Exception as e:
+            print(f"[Ref image skip] {e}")
+    return pil_imgs
+
+
+def generate_cep_package(
+    topic: str,
+    speaker_name: str,
+    role: str,
+    raw_text: str,
+    ref_images: list[tuple[str, bytes]],
+) -> dict:
     client = genai.Client(api_key=GEMINI_API_KEY)
     clipped = (raw_text or "")[:MAX_INPUT_CHARS]
+    pil_refs = decode_pil_images(ref_images)
 
     prompt = f"""
 คุณเป็นผู้ช่วยสรุปคอนเทนต์ CEP ของทีม Amway / Nutrilite โทนทันสมัย อ่านง่าย
@@ -120,6 +185,7 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
 หัวข้อ: {topic or "CEP Batch"}
 ผู้พูด/ชื่อเล่น: {speaker_name or "-"}
 ตำแหน่ง: {role or "-"}
+จำนวนรูปอ้างอิงที่แนบมา: {len(pil_refs)}
 
 เนื้อหาต้นฉบับ:
 {clipped}
@@ -128,13 +194,13 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
 {{
   "summary": "สรุปประเด็นสำคัญเป็นข้อๆ สั้น กระชับ ไม่เกิน 900 ตัวอักษร",
   "hooks": ["ฮุคข้อ 1", "ฮุคข้อ 2", "ฮุคข้อ 3"],
-  "slide_title": "หัวข้อสไลด์",
-  "slide_bullets": ["จุดที่ 1", "จุดที่ 2", "จุดที่ 3", "จุดที่ 4"]
+  "poster_headline": "พาดหัวสั้นๆ สำหรับโปสเตอร์"
 }}
 """
 
     def _text_call():
-        return client.models.generate_content(model=TEXT_MODEL, contents=prompt)
+        contents = [prompt] + pil_refs
+        return client.models.generate_content(model=TEXT_MODEL, contents=contents)
 
     resp = call_gemini_with_retry(_text_call, retries=3, base_delay=2.0)
     raw_out = (resp.text or "").strip()
@@ -150,23 +216,29 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
                 "สรุปจุดสำคัญที่หลายคนพลาด",
                 "เก็บคีย์นี้ไปใช้ต่อได้ทันที",
             ],
-            "slide_title": topic or "CEP Summary",
-            "slide_bullets": [line.strip("-• ") for line in raw_out.splitlines() if line.strip()][:4]
-            or ["ดูรายละเอียดในสรุป"],
+            "poster_headline": topic or "CEP Update",
         }
 
     poster_bytes: Optional[bytes] = None
     img_error: Optional[str] = None
+    headline = clean_discord_text(str(data.get("poster_headline") or topic), 80)
+    ref_hint = (
+        "Use the attached reference images for visual identity, colors, or product styling. "
+        if pil_refs
+        else ""
+    )
     img_prompt = (
-        f"Clean modern social media promo poster for '{topic or 'CEP Update'}' "
-        f"({speaker_name or ''} {role or ''}), minimalist blue and gold corporate aesthetic, "
-        f"no clutter, high contrast."
+        f"Create a clean vertical social media promo poster for Amway/Nutrilite CEP: '{headline}'. "
+        f"Speaker: {speaker_name or '-'} ({role or '-'}). "
+        f"{ref_hint}"
+        f"Modern dark navy, cyan, and gold editorial layout, high contrast, no clutter."
     )
 
     def _img_call():
+        contents = [img_prompt] + pil_refs
         return client.models.generate_content(
             model=IMAGE_MODEL,
-            contents=img_prompt,
+            contents=contents,
             config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
         )
 
@@ -185,39 +257,9 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
         img_error = clean_discord_text(str(e), 300)
         print(f"[Poster skipped] {img_error}")
 
-    slide_title = clean_discord_text(str(data.get("slide_title") or topic), 120)
-    bullets_raw = [clean_discord_text(str(b), 200) for b in (data.get("slide_bullets") or []) if str(b).strip()]
     hooks_raw = [clean_discord_text(str(h), 200) for h in (data.get("hooks") or []) if str(h).strip()]
     if not hooks_raw:
         hooks_raw = ["เปิดคลิปนี้ก่อนตัดสินใจ", "สรุปจุดสำคัญที่หลายคนพลาด", "เก็บคีย์นี้ไปใช้ต่อได้ทันที"]
-
-    bullets_html = "".join(f"<li>{b}</li>" for b in (bullets_raw or ["ดูรายละเอียดในสรุป"]))
-    hooks_html = "".join(f"<li>{h}</li>" for h in hooks_raw)
-    slide_html = f"""<!doctype html>
-<html lang="th">
-<head>
-<meta charset="utf-8">
-<title>{slide_title}</title>
-<style>
-  body {{ font-family: sans-serif; background: #0f172a; color: #f8fafc; padding: 40px; }}
-  .card {{ max-width: 900px; margin: 0 auto; background: #1e293b; border-radius: 16px; padding: 32px; }}
-  h1 {{ color: #38bdf8; margin-top: 0; }}
-  .meta {{ color: #94a3b8; margin-bottom: 24px; }}
-  h2 {{ color: #fbbf24; font-size: 20px; }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <h1>{slide_title}</h1>
-    <div class="meta">ผู้พูด: {clean_discord_text(speaker_name or '-', 80)} | ตำแหน่ง: {clean_discord_text(role or '-', 80)}</div>
-    <h2>ประเด็นสำคัญ</h2>
-    <ul>{bullets_html}</ul>
-    <h2>ฮุคชวนดู</h2>
-    <ol>{hooks_html}</ol>
-  </div>
-</body>
-</html>
-"""
 
     summary_clean = clean_discord_text(str(data.get("summary") or ""), 1200) or "ไม่มีสรุปเพิ่มเติม"
     hooks_text = "\n".join(f"{i + 1}. {h}" for i, h in enumerate(hooks_raw[:3]))
@@ -226,7 +268,6 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
         "hooks": hooks_text,
         "poster_bytes": poster_bytes,
         "img_error": img_error,
-        "slide_html": slide_html,
     }
 
 
@@ -235,6 +276,7 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 user_queues: dict[int, list[str]] = {}
+user_image_queues: dict[int, list[tuple[str, bytes]]] = {}
 user_meta: dict[int, dict[str, str]] = {}
 
 
@@ -242,13 +284,11 @@ def get_meta(uid: int) -> dict[str, str]:
     return user_meta.setdefault(uid, {"topic": "CEP Batch", "name": "", "role": ""})
 
 
-def has_any_input(uid: int) -> bool:
-    meta = get_meta(uid)
-    queue = user_queues.get(uid) or []
-    has_topic = bool((meta.get("topic") or "").strip()) and (meta.get("topic") != "CEP Batch")
-    has_name = bool((meta.get("name") or "").strip())
-    has_role = bool((meta.get("role") or "").strip())
-    return bool(queue or has_topic or has_name or has_role)
+def is_image_attachment(att: discord.Attachment) -> bool:
+    ctype = (att.content_type or "").lower()
+    if ctype.startswith("image/"):
+        return True
+    return os.path.splitext((att.filename or "").lower())[1] in {".png", ".jpg", ".jpeg", ".webp"}
 
 
 class ApproveView(discord.ui.View):
@@ -264,7 +304,8 @@ class ApproveView(discord.ui.View):
 
         await interaction.response.defer(thinking=True)
         meta = get_meta(self.uid)
-        queue = user_queues.get(self.uid) or []
+        queue = list(user_queues.get(self.uid) or [])
+        ref_images = list(user_image_queues.get(self.uid) or [])
 
         topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
         speaker_name = clean_discord_text((meta.get("name") or "").strip(), 80)
@@ -273,6 +314,8 @@ class ApproveView(discord.ui.View):
         raw_parts = list(queue)
         if not raw_parts:
             bits = [x for x in [topic if topic != "CEP Batch" else "", speaker_name, role] if x]
+            if ref_images:
+                bits.append(f"แนบรูปอ้างอิง {len(ref_images)} รูป")
             raw_parts.append(" / ".join(bits) if bits else topic)
         raw_text = "\n\n---\n\n".join(raw_parts)
 
@@ -283,8 +326,9 @@ class ApproveView(discord.ui.View):
                 speaker_name,
                 role,
                 raw_text,
+                ref_images,
             )
-            archive_id = await asyncio.to_thread(
+            archive_id, _ = await asyncio.to_thread(
                 save_archive,
                 topic,
                 speaker_name,
@@ -292,26 +336,30 @@ class ApproveView(discord.ui.View):
                 raw_text,
                 pkg["summary"],
                 pkg["hooks"],
+                ref_images,
             )
 
             out_ch = bot.get_channel(CEP_OUTPUT_CHANNEL_ID) or await bot.fetch_channel(CEP_OUTPUT_CHANNEL_ID)
             message_text = (
                 f"CEP #{archive_id}: {topic}\n"
-                f"ผู้พูด: {speaker_name or '-'} / ตำแหน่ง: {role or '-'}\n\n"
+                f"ผู้พูด: {speaker_name or '-'} / ตำแหน่ง: {role or '-'}\n"
+                f"รูปต้นฉบับที่เก็บไว้: {len(ref_images)} รูป\n\n"
                 f"สรุป:\n{pkg['summary']}\n\n"
                 f"ฮุคชวนดู 3 ข้อ:\n{pkg['hooks']}"
             )
             await out_ch.send(clean_discord_text(message_text, 1900))
 
             slug = slugify(topic)
-            files = [discord.File(io.BytesIO(pkg["slide_html"].encode("utf-8")), filename=f"{slug}_slides.html")]
             if pkg["poster_bytes"]:
-                files.insert(0, discord.File(io.BytesIO(pkg["poster_bytes"]), filename=f"{slug}_poster.png"))
-            await out_ch.send(files=files)
+                poster_file = discord.File(io.BytesIO(pkg["poster_bytes"]), filename=f"{slug}_poster.png")
+                await out_ch.send(content=f"โปสเตอร์ CEP #{archive_id}", file=poster_file)
 
             user_queues[self.uid] = []
+            user_image_queues[self.uid] = []
             note = " (ข้ามรูปภาพชั่วคราวเพราะโควตา/โหลด)" if pkg["img_error"] else ""
-            await interaction.followup.send(clean_discord_text(f"ส่งผลลัพธ์เข้า #cep-output แล้ว (#{archive_id}){note}", 1800))
+            await interaction.followup.send(
+                clean_discord_text(f"ส่งผลลัพธ์เข้า #cep-output แล้ว (#{archive_id}){note}", 1800)
+            )
 
         except Exception as e:
             err_text = clean_discord_text(str(e), 1700)
@@ -323,14 +371,62 @@ class ApproveView(discord.ui.View):
             await interaction.response.send_message("เฉพาะผู้สั่งคิวนี้เท่านั้นที่กดได้ครับ", ephemeral=True)
             return
         user_queues[self.uid] = []
+        user_image_queues[self.uid] = []
         user_meta[self.uid] = {"topic": "CEP Batch", "name": "", "role": ""}
-        await interaction.response.send_message("ล้างคิวและข้อมูลเรียบร้อยแล้วครับ", ephemeral=True)
+        await interaction.response.send_message("ล้างคิว รูปภาพ และข้อมูลเรียบร้อยแล้วครับ", ephemeral=True)
 
 
 @bot.event
 async def on_ready():
     init_db()
     print(f"Logged in as {bot.user} | inbox={CEP_INBOX_CHANNEL_ID} | output={CEP_OUTPUT_CHANNEL_ID}")
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+    if (
+        message.channel.id == CEP_INBOX_CHANNEL_ID
+        and message.attachments
+        and not message.content.strip().startswith("!")
+    ):
+        imgs = [att for att in message.attachments if is_image_attachment(att)]
+        if imgs:
+            q_img = user_image_queues.setdefault(message.author.id, [])
+            added = 0
+            for att in imgs:
+                data = await att.read()
+                q_img.append((att.filename or "image.png", data))
+                added += 1
+            await message.reply(f"เก็บรูปเข้าคิวรอ Approve แล้ว ({added} รูปใหม่ | รวม {len(q_img)} รูป)")
+            return
+
+    await bot.process_commands(message)
+
+
+@bot.command(name="img")
+async def cmd_img(ctx: commands.Context):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
+        return
+    imgs = [att for att in ctx.message.attachments if is_image_attachment(att)]
+    if not imgs:
+        await ctx.reply("แนบรูปภาพ (.png, .jpg, .webp) หลังคำสั่ง !img ด้วยครับ")
+        return
+    q_img = user_image_queues.setdefault(ctx.author.id, [])
+    for att in imgs:
+        data = await att.read()
+        q_img.append((att.filename or "image.png", data))
+    await ctx.reply(f"เก็บรูปเข้าคิวแล้ว (รวม {len(q_img)} รูป)")
+
+
+@bot.command(name="imgs")
+async def cmd_imgs(ctx: commands.Context):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
+        return
+    q_img = user_image_queues.get(ctx.author.id) or []
+    names = ", ".join(name for name, _ in q_img[:10]) or "-"
+    await ctx.reply(clean_discord_text(f"คิวรูปปัจจุบัน: {len(q_img)} รูป ({names})", 1800))
 
 
 @bot.command(name="add")
@@ -340,15 +436,22 @@ async def cmd_add(ctx: commands.Context, *, text: str = ""):
     chunks = []
     if text.strip():
         chunks.append(text.strip())
+    imgs_added = 0
     for att in ctx.message.attachments:
-        data = await att.read()
-        chunks.append(data.decode("utf-8", errors="ignore"))
-    if not chunks:
-        await ctx.reply("แนบไฟล์ .txt หรือพิมพ์ข้อความหลัง !add ด้วยครับ")
+        if is_image_attachment(att):
+            data = await att.read()
+            user_image_queues.setdefault(ctx.author.id, []).append((att.filename or "image.png", data))
+            imgs_added += 1
+        else:
+            data = await att.read()
+            chunks.append(data.decode("utf-8", errors="ignore"))
+    if not chunks and imgs_added == 0:
+        await ctx.reply("แนบไฟล์ .txt, รูปภาพ หรือพิมพ์ข้อความหลัง !add ด้วยครับ")
         return
     q = user_queues.setdefault(ctx.author.id, [])
     q.extend(chunks)
-    await ctx.reply(f"รับเข้าคิวแล้ว ({len(q)} รายการ | CEP Batch)")
+    img_count = len(user_image_queues.get(ctx.author.id) or [])
+    await ctx.reply(f"รับเข้าคิวแล้ว (ข้อความ {len(q)} รายการ | รูป {img_count} รูป)")
 
 
 @bot.command(name="topic")
@@ -384,11 +487,12 @@ async def cmd_approve(ctx: commands.Context):
         return
     meta = get_meta(ctx.author.id)
     count = len(user_queues.get(ctx.author.id) or [])
+    img_count = len(user_image_queues.get(ctx.author.id) or [])
     topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
     name = clean_discord_text((meta.get("name") or "").strip() or "-", 80)
     role = clean_discord_text((meta.get("role") or "").strip() or "-", 80)
-    mode_note = " (พร้อมประมวลผล)" if has_any_input(ctx.author.id) else " (โหมดค่าเริ่มต้น - กด Approve ได้เลย)"
-    summary_line = f"{topic} / {name} ({role}) - คิว {count} รายการ{mode_note}"
+    img_note = "ไม่มีรูปก็กดได้" if img_count == 0 else f"มีรูป {img_count} รูป"
+    summary_line = f"{topic} / {name} ({role}) - คิว {count} รายการ | {img_note}"
     await ctx.reply(clean_discord_text(summary_line, 1800), view=ApproveView(ctx.author.id))
 
 
