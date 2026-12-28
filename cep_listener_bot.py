@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import io
 import json
 import os
@@ -6,6 +7,7 @@ import re
 import sqlite3
 import time
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import commands
@@ -22,6 +24,7 @@ CEP_OUTPUT_CHANNEL_ID = int(os.environ.get("CEP_OUTPUT_CHANNEL_ID", "15870339943
 TEXT_MODEL = os.environ.get("CEP_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
 IMAGE_MODEL = os.environ.get("CEP_IMAGE_MODEL", "gemini-2.5-flash-image").strip()
 DB_PATH = os.environ.get("CEP_DB_PATH", "data/cep_archive.db").strip()
+TZ_NAME = os.environ.get("CEP_TZ", "Asia/Bangkok").strip()
 
 MAX_INPUT_CHARS = 35000
 MAX_REF_IMAGES = 4
@@ -40,6 +43,13 @@ ROLE_CHOICES = [
     "Member",
 ]
 
+SOURCE_CHOICES = [
+    "cep",
+    "beyond",
+    "center",
+    "begin",
+]
+
 
 def get_data_dir() -> str:
     parent = os.path.dirname(DB_PATH)
@@ -52,6 +62,15 @@ def get_images_root() -> str:
 
 def get_posters_root() -> str:
     return os.path.join(get_data_dir(), "cep_posters")
+
+
+def get_now_year_month() -> tuple[int, int, str]:
+    try:
+        tz = ZoneInfo(TZ_NAME)
+        now = datetime.now(tz)
+    except Exception:
+        now = datetime.now()
+    return now.year, now.month, now.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def clean_discord_text(text: str, limit: int = 1800) -> str:
@@ -81,6 +100,9 @@ def init_db() -> None:
                 topic TEXT,
                 speaker_name TEXT,
                 role TEXT,
+                source_type TEXT,
+                year INTEGER,
+                month INTEGER,
                 raw_text TEXT,
                 summary TEXT,
                 hooks TEXT,
@@ -92,6 +114,22 @@ def init_db() -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(cep_batches)").fetchall()}
         if "poster_path" not in cols:
             conn.execute("ALTER TABLE cep_batches ADD COLUMN poster_path TEXT")
+        if "source_type" not in cols:
+            conn.execute("ALTER TABLE cep_batches ADD COLUMN source_type TEXT")
+        if "year" not in cols:
+            conn.execute("ALTER TABLE cep_batches ADD COLUMN year INTEGER")
+        if "month" not in cols:
+            conn.execute("ALTER TABLE cep_batches ADD COLUMN month INTEGER")
+
+        # Backfill year/month อัตโนมัติสำหรับแถวเก่าที่ยังเป็น NULL
+        conn.execute(
+            """
+            UPDATE cep_batches
+            SET year = CAST(strftime('%Y', created_at) AS INTEGER),
+                month = CAST(strftime('%m', created_at) AS INTEGER)
+            WHERE (year IS NULL OR month IS NULL) AND created_at IS NOT NULL
+            """
+        )
 
         conn.execute(
             """
@@ -120,21 +158,38 @@ def save_archive(
     topic: str,
     speaker_name: str,
     role: str,
+    source_type: str,
     raw_text: str,
     summary: str,
     hooks: str,
     ref_images: list[tuple[str, bytes]],
     links: list[str],
     poster_bytes: Optional[bytes],
-) -> tuple[int, list[str], Optional[str]]:
+) -> tuple[int, list[str], Optional[str], int, int]:
     init_db()
+    year, month, created_str = get_now_year_month()
     with sqlite3.connect(DB_PATH) as conn:
         cur = conn.execute(
             """
-            INSERT INTO cep_batches (topic, speaker_name, role, raw_text, summary, hooks, poster_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO cep_batches (
+                topic, speaker_name, role, source_type, year, month,
+                raw_text, summary, hooks, poster_path, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (topic, speaker_name, role, raw_text[:MAX_INPUT_CHARS], summary, hooks, None),
+            (
+                topic,
+                speaker_name,
+                role,
+                source_type,
+                year,
+                month,
+                raw_text[:MAX_INPUT_CHARS],
+                summary,
+                hooks,
+                None,
+                created_str,
+            ),
         )
         batch_id = int(cur.lastrowid)
         saved_paths: list[str] = []
@@ -172,7 +227,7 @@ def save_archive(
             )
 
         conn.commit()
-        return batch_id, saved_paths, poster_path
+        return batch_id, saved_paths, poster_path, year, month
 
 
 def get_batch_detail(batch_id: int):
@@ -180,7 +235,8 @@ def get_batch_detail(batch_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         batch = conn.execute(
             """
-            SELECT id, topic, speaker_name, role, summary, hooks, poster_path, created_at
+            SELECT id, topic, speaker_name, role, source_type, year, month,
+                   summary, hooks, poster_path, created_at
             FROM cep_batches
             WHERE id = ?
             """,
@@ -205,13 +261,52 @@ def get_batch_detail(batch_id: int):
     return batch, imgs, links
 
 
+def get_monthly_summary(year_filter: Optional[int] = None):
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        if year_filter is not None:
+            rows = conn.execute(
+                """
+                SELECT year, month,
+                       COUNT(*) AS total_clips,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'cep' THEN 1 ELSE 0 END) AS cep_cnt,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'beyond' THEN 1 ELSE 0 END) AS beyond_cnt,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'center' THEN 1 ELSE 0 END) AS center_cnt,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'begin' THEN 1 ELSE 0 END) AS begin_cnt,
+                       SUM(CASE WHEN COALESCE(source_type, '') = '' THEN 1 ELSE 0 END) AS unspec_cnt
+                FROM cep_batches
+                WHERE year = ?
+                GROUP BY year, month
+                ORDER BY year DESC, month DESC
+                """,
+                (year_filter,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT year, month,
+                       COUNT(*) AS total_clips,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'cep' THEN 1 ELSE 0 END) AS cep_cnt,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'beyond' THEN 1 ELSE 0 END) AS beyond_cnt,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'center' THEN 1 ELSE 0 END) AS center_cnt,
+                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'begin' THEN 1 ELSE 0 END) AS begin_cnt,
+                       SUM(CASE WHEN COALESCE(source_type, '') = '' THEN 1 ELSE 0 END) AS unspec_cnt
+                FROM cep_batches
+                GROUP BY year, month
+                ORDER BY year DESC, month DESC
+                LIMIT 24
+                """
+            ).fetchall()
+    return rows
+
+
 def search_archive(keyword: str, limit: int = 5):
     init_db()
     pattern = f"%{keyword.strip()}%"
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             """
-            SELECT id, topic, speaker_name, role, summary, created_at
+            SELECT id, topic, speaker_name, role, source_type, year, month, summary, created_at
             FROM cep_batches
             WHERE topic LIKE ? OR speaker_name LIKE ? OR raw_text LIKE ? OR summary LIKE ?
             ORDER BY id DESC
@@ -228,7 +323,8 @@ def search_by_name(name_query: str, limit: int = 10):
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             """
-            SELECT b.id, b.topic, b.speaker_name, b.role, b.summary, b.created_at,
+            SELECT b.id, b.topic, b.speaker_name, b.role, b.source_type, b.year, b.month,
+                   b.summary, b.created_at,
                    (SELECT COUNT(*) FROM cep_batch_images i WHERE i.batch_id = b.id) AS img_cnt,
                    (SELECT GROUP_CONCAT(l.url, '\n') FROM cep_batch_links l WHERE l.batch_id = b.id) AS links_txt,
                    CASE WHEN COALESCE(b.poster_path, '') != '' THEN 1 ELSE 0 END AS has_poster
@@ -250,7 +346,7 @@ def search_by_name_and_topic(name_query: str, topic_query: str, limit: int = 10)
     with sqlite3.connect(DB_PATH) as conn:
         return conn.execute(
             """
-            SELECT id, topic, speaker_name, role, created_at
+            SELECT id, topic, speaker_name, role, source_type, year, month, created_at
             FROM cep_batches
             WHERE LOWER(COALESCE(speaker_name, '')) LIKE LOWER(?)
               AND (
@@ -270,7 +366,8 @@ def search_by_role(role_query: str, limit: int = 10):
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             """
-            SELECT b.id, b.topic, b.speaker_name, b.role, b.summary, b.created_at,
+            SELECT b.id, b.topic, b.speaker_name, b.role, b.source_type, b.year, b.month,
+                   b.summary, b.created_at,
                    (SELECT COUNT(*) FROM cep_batch_images i WHERE i.batch_id = b.id) AS img_cnt,
                    (SELECT COUNT(*) FROM cep_batch_links l WHERE l.batch_id = b.id) AS link_cnt
             FROM cep_batches b
@@ -308,7 +405,8 @@ def search_by_topic(topic_query: str, limit: int = 10):
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             f"""
-            SELECT b.id, b.topic, b.speaker_name, b.role, b.summary, b.created_at,
+            SELECT b.id, b.topic, b.speaker_name, b.role, b.source_type, b.year, b.month,
+                   b.summary, b.created_at,
                    (SELECT COUNT(*) FROM cep_batch_images i WHERE i.batch_id = b.id) AS img_cnt,
                    (SELECT GROUP_CONCAT(l.url, '\n') FROM cep_batch_links l WHERE l.batch_id = b.id) AS links_txt
             FROM cep_batches b
@@ -354,6 +452,7 @@ def generate_cep_package(
     topic: str,
     speaker_name: str,
     role: str,
+    source_type: str,
     raw_text: str,
     ref_images: list[tuple[str, bytes]],
     links: list[str],
@@ -369,6 +468,7 @@ def generate_cep_package(
 หัวข้อ: {topic or "CEP Batch"}
 ผู้พูด/ชื่อเล่น: {speaker_name or "-"}
 ตำแหน่ง: {role or "-"}
+แหล่งที่มาของงาน: {source_type or "-"}
 จำนวนรูปอ้างอิงที่แนบมา: {len(pil_refs)}
 ลิงก์ที่แนบมา:
 {links_block}
@@ -416,7 +516,7 @@ def generate_cep_package(
     link_hint = f"Reference links: {', '.join(links[:3])}. " if links else ""
     img_prompt = (
         f"Create a clean vertical social media promo poster for Amway/Nutrilite CEP: '{headline}'. "
-        f"Speaker: {speaker_name or '-'} ({role or '-'}). "
+        f"Speaker: {speaker_name or '-'} ({role or '-'}), Source: {source_type or '-'}. "
         f"{ref_hint}{link_hint}"
         f"Modern dark navy, cyan, and gold editorial layout, high contrast, no clutter."
     )
@@ -469,7 +569,7 @@ user_meta: dict[int, dict[str, str]] = {}
 
 
 def get_meta(uid: int) -> dict[str, str]:
-    return user_meta.setdefault(uid, {"topic": "CEP Batch", "name": "", "role": ""})
+    return user_meta.setdefault(uid, {"topic": "CEP Batch", "name": "", "role": "", "source": ""})
 
 
 def is_image_attachment(att: discord.Attachment) -> bool:
@@ -533,6 +633,32 @@ class RoleSelectView(discord.ui.View):
         self.add_item(RoleSelect(uid))
 
 
+class SourceSelect(discord.ui.Select):
+    def __init__(self, uid: int):
+        self.uid = uid
+        options = [discord.SelectOption(label=s, value=s) for s in SOURCE_CHOICES]
+        super().__init__(
+            placeholder="เลือกแหล่งที่มาของงาน...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.uid:
+            await interaction.response.send_message("เฉพาะผู้สั่งคิวนี้เท่านั้นที่เลือกได้ครับ", ephemeral=True)
+            return
+        chosen = self.values[0]
+        get_meta(self.uid)["source"] = chosen
+        await interaction.response.edit_message(content=f"ตั้งแหล่งที่มา: {chosen}", view=None)
+
+
+class SourceSelectView(discord.ui.View):
+    def __init__(self, uid: int):
+        super().__init__(timeout=120)
+        self.add_item(SourceSelect(uid))
+
+
 class ApproveView(discord.ui.View):
     def __init__(self, uid: int):
         super().__init__(timeout=300)
@@ -553,10 +679,11 @@ class ApproveView(discord.ui.View):
         topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
         speaker_name = clean_discord_text((meta.get("name") or "").strip(), 80)
         role = clean_discord_text((meta.get("role") or "").strip(), 80)
+        source_type = clean_discord_text((meta.get("source") or "").strip().lower(), 30)
 
         raw_parts = list(queue)
         if not raw_parts:
-            bits = [x for x in [topic if topic != "CEP Batch" else "", speaker_name, role] if x]
+            bits = [x for x in [topic if topic != "CEP Batch" else "", speaker_name, role, source_type] if x]
             if ref_images:
                 bits.append(f"แนบรูปอ้างอิง {len(ref_images)} รูป")
             if links:
@@ -570,15 +697,17 @@ class ApproveView(discord.ui.View):
                 topic,
                 speaker_name,
                 role,
+                source_type,
                 raw_text,
                 ref_images,
                 links,
             )
-            archive_id, _, poster_path = await asyncio.to_thread(
+            archive_id, _, poster_path, year, month = await asyncio.to_thread(
                 save_archive,
                 topic,
                 speaker_name,
                 role,
+                source_type,
                 raw_text,
                 pkg["summary"],
                 pkg["hooks"],
@@ -591,8 +720,8 @@ class ApproveView(discord.ui.View):
             links_section = "\n".join(f"- {u}" for u in links[:10]) if links else "-"
             message_text = (
                 f"CEP #{archive_id}: {topic}\n"
-                f"ผู้พูด: {speaker_name or '-'} / ตำแหน่ง: {role or '-'}\n"
-                f"รูปต้นฉบับที่เก็บไว้: {len(ref_images)} รูป | ลิงก์ที่เก็บไว้: {len(links)} ลิงก์\n\n"
+                f"ผู้พูด: {speaker_name or '-'} / ตำแหน่ง: {role or '-'} / ที่มา: {source_type or '-'}\n"
+                f"รอบ: {year}-{month:02d} | รูป: {len(ref_images)} รูป | ลิงก์: {len(links)} ลิงก์\n\n"
                 f"สรุป:\n{pkg['summary']}\n\n"
                 f"ฮุคชวนดู 3 ข้อ:\n{pkg['hooks']}\n\n"
                 f"ลิงก์ที่บันทึก:\n{links_section}"
@@ -609,7 +738,7 @@ class ApproveView(discord.ui.View):
             user_link_queues[self.uid] = []
             note = " (ข้ามรูปภาพชั่วคราวเพราะโควตา/โหลด)" if pkg["img_error"] else ""
             await interaction.followup.send(
-                clean_discord_text(f"ส่งผลลัพธ์เข้า #cep-output แล้ว (#{archive_id}){note}", 1800)
+                clean_discord_text(f"ส่งผลลัพธ์เข้า #cep-output แล้ว (#{archive_id} | {year}-{month:02d}){note}", 1800)
             )
 
         except Exception as e:
@@ -624,7 +753,7 @@ class ApproveView(discord.ui.View):
         user_queues[self.uid] = []
         user_image_queues[self.uid] = []
         user_link_queues[self.uid] = []
-        user_meta[self.uid] = {"topic": "CEP Batch", "name": "", "role": ""}
+        user_meta[self.uid] = {"topic": "CEP Batch", "name": "", "role": "", "source": ""}
         await interaction.response.send_message("ล้างคิว รูปภาพ ลิงก์ และข้อมูลเรียบร้อยแล้วครับ", ephemeral=True)
 
 
@@ -782,6 +911,21 @@ async def cmd_role(ctx: commands.Context, *, value: str = ""):
     )
 
 
+@bot.command(name="source")
+async def cmd_source(ctx: commands.Context, *, value: str = ""):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
+        return
+    cleaned = value.strip().lower()
+    if cleaned in SOURCE_CHOICES:
+        get_meta(ctx.author.id)["source"] = cleaned
+        await ctx.reply(f"ตั้งแหล่งที่มา: {cleaned}")
+        return
+    await ctx.reply(
+        "เลือกแหล่งที่มาของงานจากรายการด้านล่าง:",
+        view=SourceSelectView(ctx.author.id),
+    )
+
+
 @bot.command(name="approve")
 async def cmd_approve(ctx: commands.Context):
     if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
@@ -793,10 +937,32 @@ async def cmd_approve(ctx: commands.Context):
     topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
     name = clean_discord_text((meta.get("name") or "").strip() or "-", 80)
     role = clean_discord_text((meta.get("role") or "").strip() or "-", 80)
+    source_type = clean_discord_text((meta.get("source") or "").strip() or "-", 30)
     summary_line = (
-        f"{topic} / {name} ({role}) - คิว {count} | รูป {img_count} | ลิงก์ {link_count} (กด Approve ได้เลย)"
+        f"{topic} / {name} ({role}) [{source_type}] - คิว {count} | รูป {img_count} | ลิงก์ {link_count} (กด Approve ได้เลย)"
     )
     await ctx.reply(clean_discord_text(summary_line, 1800), view=ApproveView(ctx.author.id))
+
+
+@bot.command(name="monthly_stats")
+async def cmd_monthly_stats(ctx: commands.Context, year_arg: Optional[int] = None):
+    rows = await asyncio.to_thread(get_monthly_summary, year_arg)
+    if not rows:
+        label = f"ปี {year_arg}" if year_arg else "ทั้งหมด"
+        await ctx.reply(f"ยังไม่มีข้อมูลสรุปรายเดือนสำหรับ {label}")
+        return
+
+    header = f"สรุปจำนวนคลิป/ชุดรายเดือน ({year_arg if year_arg else 'ทุกปี'}):"
+    lines = [header]
+    total_all = 0
+    for yr, mo, total_cnt, cep_c, beyond_c, center_c, begin_c, unspec_c in rows:
+        total_all += int(total_cnt or 0)
+        ym = f"{yr}-{int(mo):02d}" if yr and mo else "ไม่ระบุเดือน"
+        lines.append(
+            f"- {ym}: รวม {total_cnt} คลิป (cep={cep_c}, beyond={beyond_c}, center={center_c}, begin={begin_c}, ไม่ระบุ={unspec_c})"
+        )
+    lines.append(f"รวมทั้งหมด: {total_all} คลิป")
+    await send_chunked_reply(ctx, "\n".join(lines))
 
 
 @bot.command(name="find")
@@ -805,7 +971,10 @@ async def cmd_find(ctx: commands.Context, *, keyword: str):
     if not rows:
         await ctx.reply(f"ไม่พบประวัติที่ตรงกับ {clean_discord_text(keyword, 80)}")
         return
-    lines = [f"#{r[0]} / {r[1]} / {r[2] or '-'} ({r[3] or '-'}) [{r[5]}]" for r in rows]
+    lines = [
+        f"#{r[0]} / {r[1]} / {r[2] or '-'} ({r[3] or '-'}) [{r[4] or '-'}] ({r[5]}-{int(r[6] or 0):02d})"
+        for r in rows
+    ]
     await ctx.reply(clean_discord_text("\n".join(lines), 1900))
 
 
@@ -818,12 +987,13 @@ async def cmd_name_find(ctx: commands.Context, *, name_query: str):
         return
 
     parts = [f"ข้อมูลทั้งหมดของชื่อ: {key} (พบ {len(rows)} ชุด)"]
-    for bid, topic, spk, role, summary, created_at, img_cnt, links_txt, has_poster in rows:
+    for bid, topic, spk, role, src_type, yr, mo, summary, created_at, img_cnt, links_txt, has_poster in rows:
         links_one_line = " | ".join(u.strip() for u in (links_txt or "").splitlines() if u.strip()) or "-"
         poster_tag = "มีโปสเตอร์" if has_poster else "ไม่มีโปสเตอร์"
+        ym = f"{yr}-{int(mo):02d}" if yr and mo else str(created_at)
         parts.append(
             f"\n#{bid} / {clean_discord_text(topic or '-', 80)}\n"
-            f"ผู้พูด: {clean_discord_text(spk or '-', 60)} / ตำแหน่ง: {clean_discord_text(role or '-', 60)} / วันที่: {created_at}\n"
+            f"ผู้พูด: {clean_discord_text(spk or '-', 60)} / ตำแหน่ง: {clean_discord_text(role or '-', 60)} / ที่มา: {src_type or '-'} / รอบ: {ym}\n"
             f"รูป: {img_cnt} / {poster_tag} / ลิงก์: {clean_discord_text(links_one_line, 240)}\n"
             f"สรุป: {clean_discord_text(summary or '-', 240)}"
         )
@@ -840,8 +1010,11 @@ async def cmd_name_topic(ctx: commands.Context, name_query: str, *, topic_query:
         )
         return
     lines = [f"ชุดของ {name_query} | หัวข้อ ~ {topic_query}:"]
-    for bid, topic, spk, role, created_at in rows:
-        lines.append(f"- #{bid} : {clean_discord_text(topic or '-', 80)} ({spk or '-'} / {role or '-'}) [{created_at}]")
+    for bid, topic, spk, role, src_type, yr, mo, created_at in rows:
+        ym = f"{yr}-{int(mo):02d}" if yr and mo else str(created_at)
+        lines.append(
+            f"- #{bid} : {clean_discord_text(topic or '-', 80)} ({spk or '-'} / {role or '-'} / {src_type or '-'}) [{ym}]"
+        )
     lines.append("พิมพ์ `!batch <id>` เพื่อดึงรูปเก่า โปสเตอร์ และสรุปเต็มของหัวข้อนั้น")
     await send_chunked_reply(ctx, "\n".join(lines))
 
@@ -859,10 +1032,11 @@ async def cmd_role_find(ctx: commands.Context, *, role_query: str):
         f"ข้อมูลที่เกี่ยวกับตำแหน่ง: {key} (พบ {len(rows)} ชุด)",
         f"ผู้พูดที่เกี่ยวข้อง: {', '.join(speakers[:12]) or '-'}",
     ]
-    for bid, topic, spk, role, summary, created_at, img_cnt, link_cnt in rows:
+    for bid, topic, spk, role, src_type, yr, mo, summary, created_at, img_cnt, link_cnt in rows:
+        ym = f"{yr}-{int(mo):02d}" if yr and mo else str(created_at)
         parts.append(
-            f"\n#{bid} / {clean_discord_text(spk or '-', 50)} ({clean_discord_text(role or '-', 50)}) - {clean_discord_text(topic or '-', 70)}\n"
-            f"วันที่: {created_at} / รูป: {img_cnt} / ลิงก์: {link_cnt}\n"
+            f"\n#{bid} / {clean_discord_text(spk or '-', 50)} ({clean_discord_text(role or '-', 50)}) [{src_type or '-'}] - {clean_discord_text(topic or '-', 70)}\n"
+            f"รอบ: {ym} / รูป: {img_cnt} / ลิงก์: {link_cnt}\n"
             f"สรุป: {clean_discord_text(summary or '-', 180)}"
         )
     await send_chunked_reply(ctx, "\n".join(parts))
@@ -877,11 +1051,12 @@ async def cmd_topic_find(ctx: commands.Context, *, topic_query: str):
         return
 
     parts = [f"ค้นหาหัวข้อ (บางส่วนได้): {key} (พบ {len(rows)} ชุด)"]
-    for bid, topic, spk, role, summary, created_at, img_cnt, links_txt in rows:
+    for bid, topic, spk, role, src_type, yr, mo, summary, created_at, img_cnt, links_txt in rows:
         links_one_line = " | ".join(u.strip() for u in (links_txt or "").splitlines() if u.strip()) or "-"
+        ym = f"{yr}-{int(mo):02d}" if yr and mo else str(created_at)
         parts.append(
             f"\n#{bid} / {clean_discord_text(topic or '-', 80)}\n"
-            f"ผู้พูด: {clean_discord_text(spk or '-', 60)} / ตำแหน่ง: {clean_discord_text(role or '-', 60)} / วันที่: {created_at}\n"
+            f"ผู้พูด: {clean_discord_text(spk or '-', 60)} / ตำแหน่ง: {clean_discord_text(role or '-', 60)} / ที่มา: {src_type or '-'} / รอบ: {ym}\n"
             f"รูป: {img_cnt} / ลิงก์: {clean_discord_text(links_one_line, 240)}\n"
             f"สรุป: {clean_discord_text(summary or '-', 240)}"
         )
@@ -895,11 +1070,12 @@ async def cmd_batch(ctx: commands.Context, batch_id: int):
         await ctx.reply(f"ไม่พบ Batch #{batch_id}")
         return
 
-    bid, topic, spk, role, summary, hooks, poster_path, created_at = batch
+    bid, topic, spk, role, src_type, yr, mo, summary, hooks, poster_path, created_at = batch
+    ym = f"{yr}-{int(mo):02d}" if yr and mo else str(created_at)
     links_txt = "\n".join(f"- {u}" for u in links) if links else "-"
     msg = (
         f"Batch #{bid}: {clean_discord_text(topic or '-', 120)}\n"
-        f"ผู้พูด: {spk or '-'} / ตำแหน่ง: {role or '-'} / วันที่: {created_at}\n\n"
+        f"ผู้พูด: {spk or '-'} / ตำแหน่ง: {role or '-'} / ที่มา: {src_type or '-'} / รอบ: {ym}\n\n"
         f"สรุป:\n{clean_discord_text(summary or '-', 1100)}\n\n"
         f"ฮุค:\n{clean_discord_text(hooks or '-', 500)}\n\n"
         f"ลิงก์:\n{clean_discord_text(links_txt, 500)}"
