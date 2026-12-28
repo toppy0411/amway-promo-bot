@@ -50,6 +50,10 @@ def get_images_root() -> str:
     return os.path.join(get_data_dir(), "cep_images")
 
 
+def get_posters_root() -> str:
+    return os.path.join(get_data_dir(), "cep_posters")
+
+
 def clean_discord_text(text: str, limit: int = 1800) -> str:
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u200b-\u200f\ufeff]", "", text or "")
     cleaned = cleaned.replace(":-|", " - ").replace("`", "'").replace("\t", " ")
@@ -68,6 +72,7 @@ def slugify(text: str) -> str:
 def init_db() -> None:
     os.makedirs(get_data_dir(), exist_ok=True)
     os.makedirs(get_images_root(), exist_ok=True)
+    os.makedirs(get_posters_root(), exist_ok=True)
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             """
@@ -79,10 +84,15 @@ def init_db() -> None:
                 raw_text TEXT,
                 summary TEXT,
                 hooks TEXT,
+                poster_path TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(cep_batches)").fetchall()}
+        if "poster_path" not in cols:
+            conn.execute("ALTER TABLE cep_batches ADD COLUMN poster_path TEXT")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS cep_batch_images (
@@ -115,15 +125,16 @@ def save_archive(
     hooks: str,
     ref_images: list[tuple[str, bytes]],
     links: list[str],
-) -> tuple[int, list[str]]:
+    poster_bytes: Optional[bytes],
+) -> tuple[int, list[str], Optional[str]]:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
         cur = conn.execute(
             """
-            INSERT INTO cep_batches (topic, speaker_name, role, raw_text, summary, hooks)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO cep_batches (topic, speaker_name, role, raw_text, summary, hooks, poster_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (topic, speaker_name, role, raw_text[:MAX_INPUT_CHARS], summary, hooks),
+            (topic, speaker_name, role, raw_text[:MAX_INPUT_CHARS], summary, hooks, None),
         )
         batch_id = int(cur.lastrowid)
         saved_paths: list[str] = []
@@ -144,6 +155,16 @@ def save_archive(
                     (batch_id, out_path),
                 )
 
+        poster_path: Optional[str] = None
+        if poster_bytes:
+            poster_path = os.path.join(get_posters_root(), f"batch_{batch_id}_poster.png")
+            with open(poster_path, "wb") as fh:
+                fh.write(poster_bytes)
+            conn.execute(
+                "UPDATE cep_batches SET poster_path = ? WHERE id = ?",
+                (poster_path, batch_id),
+            )
+
         for url in links:
             conn.execute(
                 "INSERT INTO cep_batch_links (batch_id, url) VALUES (?, ?)",
@@ -151,7 +172,37 @@ def save_archive(
             )
 
         conn.commit()
-        return batch_id, saved_paths
+        return batch_id, saved_paths, poster_path
+
+
+def get_batch_detail(batch_id: int):
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        batch = conn.execute(
+            """
+            SELECT id, topic, speaker_name, role, summary, hooks, poster_path, created_at
+            FROM cep_batches
+            WHERE id = ?
+            """,
+            (batch_id,),
+        ).fetchone()
+        if not batch:
+            return None, [], []
+        imgs = [
+            r[0]
+            for r in conn.execute(
+                "SELECT file_path FROM cep_batch_images WHERE batch_id = ? ORDER BY id ASC",
+                (batch_id,),
+            ).fetchall()
+        ]
+        links = [
+            r[0]
+            for r in conn.execute(
+                "SELECT url FROM cep_batch_links WHERE batch_id = ? ORDER BY id ASC",
+                (batch_id,),
+            ).fetchall()
+        ]
+    return batch, imgs, links
 
 
 def search_archive(keyword: str, limit: int = 5):
@@ -179,7 +230,8 @@ def search_by_name(name_query: str, limit: int = 10):
             """
             SELECT b.id, b.topic, b.speaker_name, b.role, b.summary, b.created_at,
                    (SELECT COUNT(*) FROM cep_batch_images i WHERE i.batch_id = b.id) AS img_cnt,
-                   (SELECT GROUP_CONCAT(l.url, '\n') FROM cep_batch_links l WHERE l.batch_id = b.id) AS links_txt
+                   (SELECT GROUP_CONCAT(l.url, '\n') FROM cep_batch_links l WHERE l.batch_id = b.id) AS links_txt,
+                   CASE WHEN COALESCE(b.poster_path, '') != '' THEN 1 ELSE 0 END AS has_poster
             FROM cep_batches b
             WHERE LOWER(COALESCE(b.speaker_name, '')) LIKE LOWER(?)
                OR LOWER(COALESCE(b.raw_text, '')) LIKE LOWER(?)
@@ -189,6 +241,27 @@ def search_by_name(name_query: str, limit: int = 10):
             (q, q, limit),
         ).fetchall()
     return rows
+
+
+def search_by_name_and_topic(name_query: str, topic_query: str, limit: int = 10):
+    init_db()
+    n_pat = f"%{name_query.strip()}%"
+    t_pat = f"%{topic_query.strip()}%"
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            """
+            SELECT id, topic, speaker_name, role, created_at
+            FROM cep_batches
+            WHERE LOWER(COALESCE(speaker_name, '')) LIKE LOWER(?)
+              AND (
+                LOWER(COALESCE(topic, '')) LIKE LOWER(?)
+                OR LOWER(COALESCE(summary, '')) LIKE LOWER(?)
+              )
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (n_pat, t_pat, t_pat, limit),
+        ).fetchall()
 
 
 def search_by_role(role_query: str, limit: int = 10):
@@ -501,7 +574,7 @@ class ApproveView(discord.ui.View):
                 ref_images,
                 links,
             )
-            archive_id, _ = await asyncio.to_thread(
+            archive_id, _, poster_path = await asyncio.to_thread(
                 save_archive,
                 topic,
                 speaker_name,
@@ -511,6 +584,7 @@ class ApproveView(discord.ui.View):
                 pkg["hooks"],
                 ref_images,
                 links,
+                pkg["poster_bytes"],
             )
 
             out_ch = bot.get_channel(CEP_OUTPUT_CHANNEL_ID) or await bot.fetch_channel(CEP_OUTPUT_CHANNEL_ID)
@@ -526,8 +600,8 @@ class ApproveView(discord.ui.View):
             await out_ch.send(clean_discord_text(message_text, 1900))
 
             slug = slugify(topic)
-            if pkg["poster_bytes"]:
-                poster_file = discord.File(io.BytesIO(pkg["poster_bytes"]), filename=f"{slug}_poster.png")
+            if poster_path and os.path.isfile(poster_path):
+                poster_file = discord.File(poster_path, filename=f"{slug}_poster.png")
                 await out_ch.send(content=f"โปสเตอร์ CEP #{archive_id}", file=poster_file)
 
             user_queues[self.uid] = []
@@ -744,15 +818,32 @@ async def cmd_name_find(ctx: commands.Context, *, name_query: str):
         return
 
     parts = [f"ข้อมูลทั้งหมดของชื่อ: {key} (พบ {len(rows)} ชุด)"]
-    for bid, topic, spk, role, summary, created_at, img_cnt, links_txt in rows:
+    for bid, topic, spk, role, summary, created_at, img_cnt, links_txt, has_poster in rows:
         links_one_line = " | ".join(u.strip() for u in (links_txt or "").splitlines() if u.strip()) or "-"
+        poster_tag = "มีโปสเตอร์" if has_poster else "ไม่มีโปสเตอร์"
         parts.append(
             f"\n#{bid} / {clean_discord_text(topic or '-', 80)}\n"
             f"ผู้พูด: {clean_discord_text(spk or '-', 60)} / ตำแหน่ง: {clean_discord_text(role or '-', 60)} / วันที่: {created_at}\n"
-            f"รูป: {img_cnt} / ลิงก์: {clean_discord_text(links_one_line, 240)}\n"
+            f"รูป: {img_cnt} / {poster_tag} / ลิงก์: {clean_discord_text(links_one_line, 240)}\n"
             f"สรุป: {clean_discord_text(summary or '-', 240)}"
         )
+    parts.append("\nพิมพ์ `!batch <id>` เพื่อดึงรูปเก่า โปสเตอร์ และสรุปเต็มของหัวข้อนั้น")
     await send_chunked_reply(ctx, "\n".join(parts))
+
+
+@bot.command(name="name_topic")
+async def cmd_name_topic(ctx: commands.Context, name_query: str, *, topic_query: str):
+    rows = await asyncio.to_thread(search_by_name_and_topic, name_query, topic_query, 10)
+    if not rows:
+        await ctx.reply(
+            f"ไม่พบชุดของ {clean_discord_text(name_query, 50)} ที่ตรงกับหัวข้อ {clean_discord_text(topic_query, 80)}"
+        )
+        return
+    lines = [f"ชุดของ {name_query} | หัวข้อ ~ {topic_query}:"]
+    for bid, topic, spk, role, created_at in rows:
+        lines.append(f"- #{bid} : {clean_discord_text(topic or '-', 80)} ({spk or '-'} / {role or '-'}) [{created_at}]")
+    lines.append("พิมพ์ `!batch <id>` เพื่อดึงรูปเก่า โปสเตอร์ และสรุปเต็มของหัวข้อนั้น")
+    await send_chunked_reply(ctx, "\n".join(lines))
 
 
 @bot.command(name="role_find")
@@ -797,5 +888,8 @@ async def cmd_topic_find(ctx: commands.Context, *, topic_query: str):
     await send_chunked_reply(ctx, "\n".join(parts))
 
 
-if __name__ == "__main__":
-    bot.run(DISCORD_BOT_TOKEN)
+@bot.command(name="batch")
+async def cmd_batch(ctx: commands.Context, batch_id: int):
+    batch, img_paths, links = await asyncio.to_thread(get_batch_detail, batch_id)
+    if not batch:
+        await ctx.reply(f"ไม่พบ Batch #{batch_id
