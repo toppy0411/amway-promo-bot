@@ -1,418 +1,371 @@
+import asyncio
 import io
 import json
 import os
 import re
 import sqlite3
-from dataclasses import dataclass, field
+from typing import Optional
+
 import discord
+from discord.ext import commands
 from google import genai
 from google.genai import types
 
-DISCORD_BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"].strip()
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+DISCORD_BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-INBOX_CHANNEL_ID = int(os.environ.get("CEP_INBOX_CHANNEL_ID", "1586970844133982290"))
-OUTPUT_CHANNEL_ID = int(os.environ.get("CEP_OUTPUT_CHANNEL_ID", "1587033994304946216"))
-DB_PATH = os.environ.get("CEP_DB_PATH", "data/cep_archive.db")
+CEP_INBOX_CHANNEL_ID = int(os.environ.get("CEP_INBOX_CHANNEL_ID", "1586970844133982290"))
+CEP_OUTPUT_CHANNEL_ID = int(os.environ.get("CEP_OUTPUT_CHANNEL_ID", "1587033994304946216"))
 
-TEXT_MODEL = os.environ.get("CEP_TEXT_MODEL", "gemini-3.5-flash-lite")
-IMAGE_MODEL = os.environ.get("CEP_IMAGE_MODEL", "gemini-2.5-flash-image")
+TEXT_MODEL = os.environ.get("CEP_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
+IMAGE_MODEL = os.environ.get("CEP_IMAGE_MODEL", "gemini-2.5-flash-image").strip()
+DB_PATH = os.environ.get("CEP_DB_PATH", "data/cep_archive.db").strip()
 
-intents = discord.Intents.default()
-intents.message_content = True
-client = discord.Client(intents=intents)
-genai_client = genai.Client(api_key=GEMINI_API_KEY)
+MAX_DISCORD_LEN = 1900
+MAX_INPUT_CHARS = 35000
 
 
-@dataclass
-class BatchQueue:
-    texts: list[str] = field(default_factory=list)
-    topic: str = "CEP Batch"
-    nickname: str = ""
-    role: str = ""
-    processing: bool = False
+def truncate_text(text: str, limit: int = MAX_DISCORD_LEN) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
 
 
-queues: dict[int, BatchQueue] = {}
+def slugify(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (text or "cep").strip())
+    return cleaned.strip("_")[:40] or "cep"
 
 
-def get_queue(channel_id: int) -> BatchQueue:
-    if channel_id not in queues:
-        queues[channel_id] = BatchQueue()
-    return queues[channel_id]
-
-
-def build_speakers(q: BatchQueue) -> list[dict]:
-    if q.nickname or q.role:
-        return [{"nickname": q.nickname.strip(), "role": q.role.strip()}]
-    return []
-
-
-def init_db():
-    db_dir = os.path.dirname(DB_PATH)
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS cep_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            topic TEXT NOT NULL,
-            speakers_json TEXT NOT NULL,
-            summary TEXT NOT NULL,
-            hooks_json TEXT NOT NULL,
-            slide_html TEXT NOT NULL,
-            poster_png BLOB,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+def init_db() -> None:
+    parent = os.path.dirname(DB_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cep_batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic TEXT,
+                speaker_name TEXT,
+                role TEXT,
+                raw_text TEXT,
+                summary TEXT,
+                hooks TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         )
-        """
-    )
-    conn.commit()
-    conn.close()
+        conn.commit()
 
 
-def save_record(topic, speakers, summary, hooks, slide_html, poster_png):
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        """
-        INSERT INTO cep_records (topic, speakers_json, summary, hooks_json, slide_html, poster_png)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        (
-            topic,
-            json.dumps(speakers, ensure_ascii=False),
-            summary,
-            json.dumps(hooks, ensure_ascii=False),
-            slide_html,
-            poster_png,
-        ),
-    )
-    conn.commit()
-    conn.close()
+def save_archive(topic: str, speaker_name: str, role: str, raw_text: str, summary: str, hooks: str) -> int:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO cep_batches (topic, speaker_name, role, raw_text, summary, hooks)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (topic, speaker_name, role, raw_text[:MAX_INPUT_CHARS], summary, hooks),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
 
 
-def search_records(keyword: str):
-    like = f"%{keyword.strip()}%"
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute(
-        """
-        SELECT id, topic, speakers_json, summary, hooks_json, slide_html, poster_png, created_at
-        FROM cep_records
-        WHERE topic LIKE ? OR speakers_json LIKE ? OR summary LIKE ?
-        ORDER BY id DESC
-        LIMIT 5
-        """,
-        (like, like, like),
-    ).fetchall()
-    conn.close()
+def search_archive(keyword: str, limit: int = 5):
+    init_db()
+    pattern = f"%{keyword.strip()}%"
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, topic, speaker_name, role, summary, created_at
+            FROM cep_batches
+            WHERE topic LIKE ? OR speaker_name LIKE ? OR raw_text LIKE ? OR summary LIKE ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (pattern, pattern, pattern, pattern, limit),
+        ).fetchall()
     return rows
 
 
-def split_chunks(text: str, limit: int = 1900):
-    return [text[i : i + limit] for i in range(0, len(text), limit)]
+def call_gemini_with_retry(fn, retries: int = 3, base_delay: float = 2.0):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return fn()
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            is_retryable = ("503" in msg) or ("UNAVAILABLE" in msg) or ("429" in msg)
+            if not is_retryable or attempt == retries - 1:
+                raise
+            time_to_sleep = base_delay * (2**attempt)
+            print(f"[Gemini retry {attempt + 1}/{retries}] {msg[:200]} -> sleep {time_to_sleep}s")
+            import time
+
+            time.sleep(time_to_sleep)
+    raise last_err
 
 
-def format_speakers(speakers: list[dict]) -> str:
-    items = [
-        f"{s.get('nickname', '').strip()} ({s.get('role', '').strip()})".strip(" ()")
-        for s in speakers
-        if (s.get("nickname") or s.get("role"))
-    ]
-    return ", ".join(items) if items else "-"
+def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str) -> dict:
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    clipped = (raw_text or "")[:MAX_INPUT_CHARS]
 
+    prompt = f"""
+คุณเป็นผู้ช่วยสรุปคอนเทนต์ CEP ของทีม Amway / Nutrilite โทนทันสมัย อ่านง่าย เหมาะกับ Gen Z
+หัวข้อ: {topic or "CEP Batch"}
+ผู้พูด/ชื่อเล่น: {speaker_name or "-"}
+ตำแหน่ง: {role or "-"}
 
-def build_slides_html(title: str, speakers: list, summary: str, hooks: list) -> str:
-    speaker_line = format_speakers(speakers)
-    hooks_html = "".join(f"<li>{h}</li>" for h in hooks)
-    safe_summary = (
-        summary.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\n", "<br>")
+เนื้อหาต้นฉบับ:
+{clipped}
+
+ตอบเป็น JSON เท่านั้น (ไม่ต้องมี ```json) โดยมีคีย์ดังนี้:
+{{
+  "summary": "สรุปประเด็นสำคัญเป็นข้อๆ กระชับไม่เกิน 1,200 ตัวอักษร",
+  "hooks": ["ฮุคชวนกดดูข้อ 1", "ฮุคชวนกดดูข้อ 2", "ฮุคชวนกดดูข้อ 3"],
+  "slide_title": "หัวข้อสไลด์",
+  "slide_bullets": ["จุดที่ 1", "จุดที่ 2", "จุดที่ 3", "จุดที่ 4"]
+}}
+"""
+
+    def _text_call():
+        return client.models.generate_content(model=TEXT_MODEL, contents=prompt)
+
+    resp = call_gemini_with_retry(_text_call, retries=3, base_delay=2.0)
+    raw_out = (resp.text or "").strip()
+    raw_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.IGNORECASE).strip()
+
+    try:
+        data = json.loads(raw_out)
+    except Exception:
+        data = {
+            "summary": raw_out[:1200] or "สรุปไม่สำเร็จ",
+            "hooks": ["เปิดคลิปนี้ก่อนตัดสินใจ", "สรุปจุดสำคัญที่หลายคนพลาด", "เก็บคีย์นี้ไปใช้ต่อได้ทันที"],
+            "slide_title": topic or "CEP Summary",
+            "slide_bullets": [line.strip("-• ") for line in raw_out.splitlines() if line.strip()][:4] or ["ดูรายละเอียดในสรุป"],
+        }
+
+    poster_bytes: Optional[bytes] = None
+    img_error: Optional[str] = None
+    img_prompt = (
+        f"Clean modern social media promo poster for '{topic or 'CEP Update'}' "
+        f"({speaker_name or ''} {role or ''}), minimalist blue and gold corporate aesthetic, "
+        f"no clutter, high contrast."
     )
-    return f"""<!doctype html>
+
+    def _img_call():
+        return client.models.generate_content(
+            model=IMAGE_MODEL,
+            contents=img_prompt,
+            config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
+        )
+
+    try:
+        img_resp = call_gemini_with_retry(_img_call, retries=2, base_delay=2.0)
+        for cand in getattr(img_resp, "candidates", []) or []:
+            content = getattr(cand, "content", None)
+            for part in getattr(content, "parts", []) or []:
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    poster_bytes = inline.data
+                    break
+            if poster_bytes:
+                break
+    except Exception as e:
+        img_error = truncate_text(str(e), 300)
+        print(f"[Poster skipped] {img_error}")
+
+    bullets_html = "".join(f"<li>{b}</li>" for b in (data.get("slide_bullets") or []))
+    hooks_html = "".join(f"<li>{h}</li>" for h in (data.get("hooks") or []))
+    slide_html = f"""<!doctype html>
 <html lang="th">
-<head><meta charset="utf-8" /><title>{title}</title></head>
-<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;padding:32px;">
-  <div style="max-width:900px;margin:0 auto;background:#1e293b;padding:28px;border-radius:16px;">
-    <h1 style="color:#fbbf24;">{title}</h1>
-    <p style="color:#94a3b8;">ชื่อเล่น / ตำแหน่ง: {speaker_line}</p>
-    <div>{safe_summary}</div>
-    <h3 style="color:#fbbf24;">ฮุค 3 ข้อ (Gen Z)</h3>
-    <ul>{hooks_html}</ul>
+<head>
+<meta charset="utf-8">
+<title>{data.get("slide_title", topic)}</title>
+<style>
+  body {{ font-family: sans-serif; background: #0f172a; color: #f8fafc; padding: 40px; }}
+  .card {{ max-width: 900px; margin: 0 auto; background: #1e293b; border-radius: 16px; padding: 32px; }}
+  h1 {{ color: #38bdf8; margin-top: 0; }}
+  .meta {{ color: #94a3b8; margin-bottom: 24px; }}
+  h2 {{ color: #fbbf24; font-size: 20px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>{data.get("slide_title", topic)}</h1>
+    <div class="meta">ผู้พูด: {speaker_name or "-"} | ตำแหน่ง: {role or "-"}</div>
+    <h2>ประเด็นสำคัญ</h2>
+    <ul>{bullets_html}</ul>
+    <h2>ฮุคชวนดู</h2>
+    <ol>{hooks_html}</ol>
   </div>
-</body></html>"""
+</body>
+</html>
+"""
+
+    hooks_list = data.get("hooks") or []
+    hooks_text = "\n".join(f"{i + 1}. {h}" for i, h in enumerate(hooks_list))
+    return {
+        "summary": truncate_text(data.get("summary", ""), 1500),
+        "hooks": truncate_text(hooks_text, 1000),
+        "poster_bytes": poster_bytes,
+        "img_error": img_error,
+        "slide_html": slide_html,
+    }
 
 
-def generate_poster_bytes(topic: str, summary: str, hooks: list[str]) -> bytes:
-    hook_line = hooks[0] if hooks else topic
-    prompt = (
-        f"Vertical editorial skincare poster (3:4) for {topic}, "
-        f"dark charcoal and warm champagne gold lighting with subtle diamond shimmer and botanical leaf accents, "
-        f"bold headline at top '{hook_line[:48]}', concise summary points from '{summary[:120]}', "
-        f"flat front-facing layout, no call-to-action or promotional CTA text."
-    )
-    img_resp = genai_client.models.generate_content(
-        model=IMAGE_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
-    )
-    for part in img_resp.candidates[0].content.parts:
-        if getattr(part, "inline_data", None) and part.inline_data.data:
-            return part.inline_data.data
-    raise RuntimeError("ไม่พบข้อมูลภาพโปสเตอร์จาก Gemini")
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+user_queues: dict[int, list[str]] = {}
+user_meta: dict[int, dict[str, str]] = {}
 
 
-async def extract_text_from_message(message: discord.Message, prefix_to_strip: str = "") -> str:
-    parts = []
-    body = message.content.strip()
-    if prefix_to_strip and body.startswith(prefix_to_strip):
-        body = body.removeprefix(prefix_to_strip).strip()
-    if body:
-        parts.append(body)
-
-    for att in message.attachments:
-        if att.filename.lower().endswith((".txt", ".md")):
-            parts.append((await att.read()).decode("utf-8", errors="ignore"))
-
-    if not parts and message.reference and message.reference.resolved:
-        ref = message.reference.resolved
-        if isinstance(ref, discord.Message) and ref.content:
-            parts.append(ref.content)
-
-    return "\n".join(p.strip() for p in parts if p.strip())
+def get_meta(uid: int) -> dict[str, str]:
+    return user_meta.setdefault(uid, {"topic": "CEP Batch", "name": "", "role": ""})
 
 
-async def resolve_output_channel(source_channel: discord.abc.Messageable) -> discord.abc.Messageable:
-    if OUTPUT_CHANNEL_ID:
-        ch = client.get_channel(OUTPUT_CHANNEL_ID) or await client.fetch_channel(OUTPUT_CHANNEL_ID)
-        if ch:
-            return ch
-    return source_channel
-
-
-class ApproveBatchView(discord.ui.View):
-    def __init__(self, channel_id: int, anchor_message: discord.Message):
-        super().__init__(timeout=None)
-        self.channel_id = channel_id
-        self.anchor_message = anchor_message
+class ApproveView(discord.ui.View):
+    def __init__(self, uid: int):
+        super().__init__(timeout=300)
+        self.uid = uid
 
     @discord.ui.button(label="Approve & ประมวลผลทั้งหมด", style=discord.ButtonStyle.success)
-    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
-        q = get_queue(self.channel_id)
-        if q.processing:
-            await interaction.response.send_message("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ", ephemeral=True)
-            return
-        if not q.texts:
-            await interaction.response.send_message("ไม่มีเท็กซ์ในคิวครับ", ephemeral=True)
+    async def approve_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.uid:
+            await interaction.response.send_message("เฉพาะผู้สั่งคิวนี้เท่านั้นที่กดได้ครับ", ephemeral=True)
             return
 
-        q.processing = True
-        for child in self.children:
-            child.disabled = True
-        await interaction.response.edit_message(
-            content=f"กำลังประมวลผล **{q.topic}** ({len(q.texts)} เท็กซ์) — ล็อกคิวรับชุดใหม่ชั่วคราว...",
-            view=self,
-        )
+        queue = user_queues.get(self.uid) or []
+        if not queue:
+            await interaction.response.send_message("คิวว่าง ไม่มีข้อมูลให้ประมวลผลครับ", ephemeral=True)
+            return
 
-        output_ch = await resolve_output_channel(self.anchor_message.channel)
+        await interaction.response.defer(thinking=True)
+        meta = get_meta(self.uid)
+        raw_text = "\n\n---\n\n".join(queue)
 
         try:
-            combined_text = "\n\n---\n\n".join(
-                f"[เท็กซ์ที่ {i + 1}]\n{t}" for i, t in enumerate(q.texts)
+            pkg = await asyncio.to_thread(
+                generate_cep_package,
+                meta.get("topic", "CEP Batch"),
+                meta.get("name", ""),
+                meta.get("role", ""),
+                raw_text,
             )
-            preset_speakers = build_speakers(q)
-            prompt = f"""
-แยกและสรุปข้อความ CEP ต่อไปนี้เป็น JSON เท่านั้น:
-{{
-  "topic": "หัวข้อกระชับ",
-  "speakers": [{{"nickname": "ชื่อเล่น", "role": "ตำแหน่ง"}}],
-  "summary": "เนื้อหาเรียบเรียงกระชับ อ่านจบง่าย",
-  "hooks": ["ฮุค 1 โทน Gen Z", "ฮุค 2 โทน Gen Z", "ฮุค 3 โทน Gen Z"]
-}}
-
-หัวข้อตั้งต้น: {q.topic}
-ผู้พูดตั้งต้น: {json.dumps(preset_speakers, ensure_ascii=False)}
-ข้อความรวม:
-{combined_text[:28000]}
-"""
-            resp = genai_client.models.generate_content(
-                model=TEXT_MODEL,
-                contents=prompt,
-                config={"response_mime_type": "application/json"},
-            )
-            data = json.loads(resp.text or "{}")
-            topic = (data.get("topic") or q.topic).strip()
-            summary = (data.get("summary") or "").strip()
-            hooks = (data.get("hooks") or [])[:3]
-
-            ai_speakers = data.get("speakers") or []
-            ai_first = ai_speakers[0] if ai_speakers else {}
-            speakers = build_speakers(q)
-            if speakers:
-                if not speakers[0]["nickname"] and ai_first.get("nickname"):
-                    speakers[0]["nickname"] = str(ai_first["nickname"]).strip()
-                if not speakers[0]["role"] and ai_first.get("role"):
-                    speakers[0]["role"] = str(ai_first["role"]).strip()
-            else:
-                speakers = ai_speakers
-
-            slide_html = build_slides_html(topic, speakers, summary, hooks)
-            poster_png = generate_poster_bytes(topic, summary, hooks)
-            save_record(topic, speakers, summary, hooks, slide_html, poster_png)
-
-            sp_text = format_speakers(speakers)
-            hook_text = "\n".join(f"{i + 1}. {h}" for i, h in enumerate(hooks))
-            out_msg = (
-                f"**หัวข้อ:** {topic}\n"
-                f"**ชื่อเล่น / ตำแหน่ง:** {sp_text}\n\n"
-                f"**เนื้อหาเรียบเรียงกระชับ:**\n{summary}\n\n"
-                f"**ฮุค 3 ข้อ (Gen Z):**\n{hook_text}"
-            )
-            for chunk in split_chunks(out_msg):
-                await output_ch.send(chunk)
-
-            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", topic).strip("_") or "cep"
-            await output_ch.send(
-                files=[
-                    discord.File(io.BytesIO(poster_png), filename=f"{slug}_poster.png"),
-                    discord.File(io.BytesIO(slide_html.encode("utf-8")), filename=f"{slug}_slides.html"),
-                ]
+            archive_id = await asyncio.to_thread(
+                save_archive,
+                meta.get("topic", "CEP Batch"),
+                meta.get("name", ""),
+                meta.get("role", ""),
+                raw_text,
+                pkg["summary"],
+                pkg["hooks"],
             )
 
-            queues[self.channel_id] = BatchQueue()
-            await interaction.followup.send(
-                f"เสร็จสิ้นชุด **{topic}** แล้ว ส่งไปที่ห้องผลลัพธ์เรียบร้อย พร้อมรับเท็กซ์ชุดใหม่"
+            out_ch = bot.get_channel(CEP_OUTPUT_CHANNEL_ID) or await bot.fetch_channel(CEP_OUTPUT_CHANNEL_ID)
+            header = (
+                f"**CEP #{archive_id}: {meta.get('topic', 'CEP Batch')}**\n"
+                f"ผู้พูด: `{meta.get('name') or '-'}` | ตำแหน่ง: `{meta.get('role') or '-'}`\n\n"
+                f"**สรุป:**\n{pkg['summary']}\n\n"
+                f"**ฮุคชวนดู 3 ข้อ:**\n{pkg['hooks']}"
             )
+            await out_ch.send(truncate_text(header, 1950))
+
+            slug = slugify(meta.get("topic", "cep"))
+            files = [discord.File(io.BytesIO(pkg["slide_html"].encode("utf-8")), filename=f"{slug}_slides.html")]
+            if pkg["poster_bytes"]:
+                files.insert(0, discord.File(io.BytesIO(pkg["poster_bytes"]), filename=f"{slug}_poster.png"))
+            await out_ch.send(files=files)
+
+            user_queues[self.uid] = []
+            note = " (ข้ามรูปภาพชั่วคราวเพราะโควตา/โหลด)" if pkg["img_error"] else ""
+            await interaction.followup.send(truncate_text(f"ส่งผลลัพธ์เข้า `#cep-output` แล้ว (#{archive_id}){note}", 1800))
+
         except Exception as e:
-            q.processing = False
-            for child in self.children:
-                child.disabled = False
-            await interaction.followup.send(f"ประมวลผลไม่สำเร็จ: `{e}`")
+            err_text = truncate_text(str(e), 1700)
+            await interaction.followup.send(f"ประมวลผลไม่สำเร็จ: `{err_text}`")
 
     @discord.ui.button(label="ล้างคิว", style=discord.ButtonStyle.danger)
-    async def clear(self, interaction: discord.Interaction, button: discord.ui.Button):
-        q = get_queue(self.channel_id)
-        if q.processing:
-            await interaction.response.send_message("กำลังประมวลผลอยู่ ล้างคิวไม่ได้ครับ", ephemeral=True)
+    async def clear_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.uid:
+            await interaction.response.send_message("เฉพาะผู้สั่งคิวนี้เท่านั้นที่กดได้ครับ", ephemeral=True)
             return
-        queues[self.channel_id] = BatchQueue()
-        for child in self.children:
-            child.disabled = True
-        await interaction.response.edit_message(content="ล้างคิวเรียบร้อยแล้ว พร้อมรับเท็กซ์ชุดใหม่", view=self)
+        user_queues[self.uid] = []
+        await interaction.response.send_message("ล้างคิวเรียบร้อยแล้วครับ", ephemeral=True)
 
 
-@client.event
+@bot.event
 async def on_ready():
     init_db()
-    print(f"Logged in as {client.user} | inbox={INBOX_CHANNEL_ID} | output={OUTPUT_CHANNEL_ID}")
+    print(f"Logged in as {bot.user} | inbox={CEP_INBOX_CHANNEL_ID} | output={CEP_OUTPUT_CHANNEL_ID}")
 
 
-@client.event
-async def on_message(message: discord.Message):
-    if message.author.bot:
+@bot.command(name="add")
+async def cmd_add(ctx: commands.Context, *, text: str = ""):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
-
-    content = message.content.strip()
-
-    if content.startswith("!find "):
-        if OUTPUT_CHANNEL_ID and message.channel.id not in (OUTPUT_CHANNEL_ID, INBOX_CHANNEL_ID):
-            return
-        keyword = content.removeprefix("!find ").strip()
-        rows = search_records(keyword)
-        if not rows:
-            await message.reply(f"ไม่พบข้อมูลที่ตรงกับ `{keyword}` ครับ")
-            return
-        output_ch = await resolve_output_channel(message.channel)
-        for rec_id, topic, speakers_json, summary, hooks_json, slide_html, poster_png, created_at in rows:
-            speakers = json.loads(speakers_json)
-            hooks = json.loads(hooks_json)
-            sp_text = format_speakers(speakers)
-            hook_text = "\n".join(f"{i + 1}. {h}" for i, h in enumerate(hooks))
-            body = (
-                f"**#{rec_id} | {topic}** ({created_at})\n"
-                f"**ชื่อเล่น / ตำแหน่ง:** {sp_text}\n\n"
-                f"**เนื้อหาเรียบเรียงกระชับ:**\n{summary}\n\n"
-                f"**ฮุค 3 ข้อ (Gen Z):**\n{hook_text}"
-            )
-            for chunk in split_chunks(body):
-                await output_ch.send(chunk)
-
-            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", topic).strip("_") or "cep"
-            files = [discord.File(io.BytesIO(slide_html.encode("utf-8")), filename=f"{slug}_slides.html")]
-            if poster_png:
-                files.insert(0, discord.File(io.BytesIO(poster_png), filename=f"{slug}_poster.png"))
-            await output_ch.send(files=files)
+    chunks = []
+    if text.strip():
+        chunks.append(text.strip())
+    for att in ctx.message.attachments:
+        data = await att.read()
+        chunks.append(data.decode("utf-8", errors="ignore"))
+    if not chunks:
+        await ctx.reply("แนบไฟล์ `.txt` หรือพิมพ์ข้อความหลัง `!add` ด้วยครับ")
         return
+    q = user_queues.setdefault(ctx.author.id, [])
+    q.extend(chunks)
+    await ctx.reply(f"รับเข้าคิวแล้ว ({len(q)} รายการ | CEP Batch)")
 
-    if INBOX_CHANNEL_ID and message.channel.id != INBOX_CHANNEL_ID:
+
+@bot.command(name="topic")
+async def cmd_topic(ctx: commands.Context, *, value: str):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
+    get_meta(ctx.author.id)["topic"] = value.strip()
+    await ctx.reply(f"ตั้งหัวข้อ: `{value.strip()}`")
 
-    q = get_queue(message.channel.id)
 
-    if content.startswith("!add"):
-        if q.processing:
-            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ รอเสร็จก่อนค่อย `!add` ชุดใหม่ครับ")
-            return
-        text = await extract_text_from_message(message, prefix_to_strip="!add")
-        if not text:
-            await message.reply("ใส่ข้อความต่อท้าย `!add`, แนบ `.txt` หรือ Reply ข้อความเท็กซ์ครับ")
-            return
-        q.texts.append(text)
-        await message.reply(f"รับเท็กซ์เข้าคิวแล้ว (รวม **{len(q.texts)}** ชุด | หัวข้อ: `{q.topic}`)")
+@bot.command(name="name")
+async def cmd_name(ctx: commands.Context, *, value: str):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
+    get_meta(ctx.author.id)["name"] = value.strip()
+    await ctx.reply(f"ตั้งชื่อผู้พูด: `{value.strip()}`")
 
-    if content.startswith("!topic"):
-        if q.processing:
-            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
-            return
-        val = content.removeprefix("!topic").strip()
-        if not val:
-            await message.reply("ใส่หัวข้อต่อท้าย เช่น `!topic INSPIRE 2025.05.04`")
-            return
-        q.topic = val
-        await message.reply(f"ตั้งหัวข้อเป็น: **{q.topic}**")
+
+@bot.command(name="role")
+async def cmd_role(ctx: commands.Context, *, value: str):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
+    get_meta(ctx.author.id)["role"] = value.strip()
+    await ctx.reply(f"ตั้งตำแหน่ง: `{value.strip()}`")
 
-    if content.startswith("!name"):
-        if q.processing:
-            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
-            return
-        val = content.removeprefix("!name").strip()
-        if not val:
-            await message.reply("ใส่ชื่อเล่นต่อท้าย เช่น `!name ปาย`")
-            return
-        q.nickname = val
-        await message.reply(f"ตั้งชื่อเล่นเป็น: **{q.nickname}**")
+
+@bot.command(name="approve")
+async def cmd_approve(ctx: commands.Context):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
+    meta = get_meta(ctx.author.id)
+    count = len(user_queues.get(ctx.author.id) or [])
+    summary_line = f"**{meta.get('topic', 'CEP Batch')}** | `{meta.get('name') or '-'}` ({meta.get('role') or '-'}) — คิว `{count}` รายการ"
+    await ctx.reply(truncate_text(summary_line, 1800), view=ApproveView(ctx.author.id))
 
-    if content.startswith("!role"):
-        if q.processing:
-            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
-            return
-        val = content.removeprefix("!role").strip()
-        if not val:
-            await message.reply("ใส่ตำแหน่งต่อท้าย เช่น `!role Founder Platinum`")
-            return
-        q.role = val
-        await message.reply(f"ตั้งตำแหน่งเป็น: **{q.role}**")
+
+@bot.command(name="find")
+async def cmd_find(ctx: commands.Context, *, keyword: str):
+    rows = await asyncio.to_thread(search_archive, keyword, 5)
+    if not rows:
+        await ctx.reply(f"ไม่พบประวัติที่ตรงกับ `{keyword}`")
         return
-
-    if content.startswith("!approve"):
-        if q.processing:
-            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
-            return
-        if not q.texts:
-            await message.reply("ยังไม่มีเท็กซ์ในคิว ให้ส่ง `!add <เท็กซ์>` อย่างน้อย 1 ครั้งก่อนครับ")
-            return
-
-        speakers = build_speakers(q)
-        view = ApproveBatchView(message.channel.id, message)
-        await message.reply(
-            f"พร้อมประมวลผล **{q.topic}** | ผู้พูด: **{format_speakers(speakers)}** "
-            f"(จำนวน **{len(q.texts)}** เท็กซ์) กดปุ่มเพื่อยืนยัน:",
-            view=view,
-        )
+    lines = [f"#{r[0]} | **{r[1]}** | {r[2] or '-'} ({r[3] or '-'}) [{r[5]}]" for r in rows]
+    await ctx.reply(truncate_text("\n".join(lines), 1900))
 
 
-client.run(DISCORD_BOT_TOKEN)
+if __name__ == "__main__":
+    bot.run(DISCORD_BOT_TOKEN)
