@@ -38,6 +38,7 @@ ROLE_CHOICES = [
     "F.Diamond",
     "Diamond",
     "Founder's Diamond",
+    "FCA",
     "Platinum",
     "Silver",
     "Member",
@@ -48,6 +49,8 @@ SOURCE_CHOICES = [
     "beyond",
     "center",
     "begin",
+    "zoom",
+    "expo",
 ]
 
 
@@ -263,17 +266,22 @@ def get_batch_detail(batch_id: int):
 def get_monthly_summary(year_filter: Optional[int] = None):
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
+        base_select = """
+            SELECT year, month,
+                   COUNT(*) AS total_clips,
+                   SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'cep' THEN 1 ELSE 0 END) AS cep_cnt,
+                   SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'beyond' THEN 1 ELSE 0 END) AS beyond_cnt,
+                   SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'center' THEN 1 ELSE 0 END) AS center_cnt,
+                   SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'begin' THEN 1 ELSE 0 END) AS begin_cnt,
+                   SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'zoom' THEN 1 ELSE 0 END) AS zoom_cnt,
+                   SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'expo' THEN 1 ELSE 0 END) AS expo_cnt,
+                   SUM(CASE WHEN COALESCE(source_type, '') = '' THEN 1 ELSE 0 END) AS unspec_cnt
+            FROM cep_batches
+        """
         if year_filter is not None:
             rows = conn.execute(
-                """
-                SELECT year, month,
-                       COUNT(*) AS total_clips,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'cep' THEN 1 ELSE 0 END) AS cep_cnt,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'beyond' THEN 1 ELSE 0 END) AS beyond_cnt,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'center' THEN 1 ELSE 0 END) AS center_cnt,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'begin' THEN 1 ELSE 0 END) AS begin_cnt,
-                       SUM(CASE WHEN COALESCE(source_type, '') = '' THEN 1 ELSE 0 END) AS unspec_cnt
-                FROM cep_batches
+                base_select
+                + """
                 WHERE year = ?
                 GROUP BY year, month
                 ORDER BY year DESC, month DESC
@@ -282,15 +290,8 @@ def get_monthly_summary(year_filter: Optional[int] = None):
             ).fetchall()
         else:
             rows = conn.execute(
-                """
-                SELECT year, month,
-                       COUNT(*) AS total_clips,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'cep' THEN 1 ELSE 0 END) AS cep_cnt,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'beyond' THEN 1 ELSE 0 END) AS beyond_cnt,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'center' THEN 1 ELSE 0 END) AS center_cnt,
-                       SUM(CASE WHEN LOWER(COALESCE(source_type, '')) = 'begin' THEN 1 ELSE 0 END) AS begin_cnt,
-                       SUM(CASE WHEN COALESCE(source_type, '') = '' THEN 1 ELSE 0 END) AS unspec_cnt
-                FROM cep_batches
+                base_select
+                + """
                 GROUP BY year, month
                 ORDER BY year DESC, month DESC
                 LIMIT 24
@@ -954,11 +955,11 @@ async def cmd_monthly_stats(ctx: commands.Context, year_arg: Optional[int] = Non
     header = f"สรุปจำนวนคลิป/ชุดรายเดือน ({year_arg if year_arg else 'ทุกปี'}):"
     lines = [header]
     total_all = 0
-    for yr, mo, total_cnt, cep_c, beyond_c, center_c, begin_c, unspec_c in rows:
+    for yr, mo, total_cnt, cep_c, beyond_c, center_c, begin_c, zoom_c, expo_c, unspec_c in rows:
         total_all += int(total_cnt or 0)
         ym = f"{yr}-{int(mo):02d}" if yr and mo else "ไม่ระบุเดือน"
         lines.append(
-            f"- {ym}: รวม {total_cnt} คลิป (cep={cep_c}, beyond={beyond_c}, center={center_c}, begin={begin_c}, ไม่ระบุ={unspec_c})"
+            f"- {ym}: รวม {total_cnt} คลิป (cep={cep_c}, beyond={beyond_c}, center={center_c}, begin={begin_c}, zoom={zoom_c}, expo={expo_c}, ไม่ระบุ={unspec_c})"
         )
     lines.append(f"รวมทั้งหมด: {total_all} คลิป")
     await send_chunked_reply(ctx, "\n".join(lines))
