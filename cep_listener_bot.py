@@ -27,6 +27,19 @@ MAX_INPUT_CHARS = 35000
 MAX_REF_IMAGES = 4
 URL_RE = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 
+ROLE_CHOICES = [
+    "F.emd",
+    "EMD",
+    "F.Platinum",
+    "EDC",
+    "F.Diamond",
+    "Diamond",
+    "Founder's Diamond",
+    "Platinum",
+    "Silver",
+    "Member",
+]
+
 
 def get_data_dir() -> str:
     parent = os.path.dirname(DB_PATH)
@@ -154,6 +167,83 @@ def search_archive(keyword: str, limit: int = 5):
             LIMIT ?
             """,
             (pattern, pattern, pattern, pattern, limit),
+        ).fetchall()
+    return rows
+
+
+def search_by_name(name_query: str, limit: int = 10):
+    init_db()
+    q = f"%{name_query.strip()}%"
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT b.id, b.topic, b.speaker_name, b.role, b.summary, b.created_at,
+                   (SELECT COUNT(*) FROM cep_batch_images i WHERE i.batch_id = b.id) AS img_cnt,
+                   (SELECT GROUP_CONCAT(l.url, '\n') FROM cep_batch_links l WHERE l.batch_id = b.id) AS links_txt
+            FROM cep_batches b
+            WHERE LOWER(COALESCE(b.speaker_name, '')) LIKE LOWER(?)
+               OR LOWER(COALESCE(b.raw_text, '')) LIKE LOWER(?)
+            ORDER BY b.id DESC
+            LIMIT ?
+            """,
+            (q, q, limit),
+        ).fetchall()
+    return rows
+
+
+def search_by_role(role_query: str, limit: int = 10):
+    init_db()
+    q = f"%{role_query.strip()}%"
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT b.id, b.topic, b.speaker_name, b.role, b.summary, b.created_at,
+                   (SELECT COUNT(*) FROM cep_batch_images i WHERE i.batch_id = b.id) AS img_cnt,
+                   (SELECT COUNT(*) FROM cep_batch_links l WHERE l.batch_id = b.id) AS link_cnt
+            FROM cep_batches b
+            WHERE LOWER(COALESCE(b.role, '')) LIKE LOWER(?)
+            ORDER BY b.id DESC
+            LIMIT ?
+            """,
+            (q, limit),
+        ).fetchall()
+    return rows
+
+
+def search_by_topic(topic_query: str, limit: int = 10):
+    init_db()
+    tokens = [t.strip().lower() for t in re.split(r"[\s,]+", topic_query or "") if t.strip()]
+    if not tokens:
+        return []
+
+    clauses = []
+    params = []
+    for tok in tokens:
+        pat = f"%{tok}%"
+        clauses.append(
+            "("
+            "LOWER(COALESCE(b.topic, '')) LIKE ? OR "
+            "LOWER(COALESCE(b.summary, '')) LIKE ? OR "
+            "LOWER(COALESCE(b.raw_text, '')) LIKE ?"
+            ")"
+        )
+        params.extend([pat, pat, pat])
+
+    where_sql = " AND ".join(clauses)
+    params.append(limit)
+
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT b.id, b.topic, b.speaker_name, b.role, b.summary, b.created_at,
+                   (SELECT COUNT(*) FROM cep_batch_images i WHERE i.batch_id = b.id) AS img_cnt,
+                   (SELECT GROUP_CONCAT(l.url, '\n') FROM cep_batch_links l WHERE l.batch_id = b.id) AS links_txt
+            FROM cep_batches b
+            WHERE {where_sql}
+            ORDER BY b.id DESC
+            LIMIT ?
+            """,
+            params,
         ).fetchall()
     return rows
 
@@ -325,6 +415,49 @@ def add_links_for_user(uid: int, urls: list[str]) -> int:
             q.append(cleaned)
             added += 1
     return added
+
+
+async def send_chunked_reply(ctx: commands.Context, text: str, chunk_size: int = 1800):
+    lines = text.splitlines()
+    buf = []
+    cur_len = 0
+    for line in lines:
+        add_len = len(line) + 1
+        if buf and cur_len + add_len > chunk_size:
+            await ctx.reply("\n".join(buf))
+            buf = [line]
+            cur_len = len(line)
+        else:
+            buf.append(line)
+            cur_len += add_len
+    if buf:
+        await ctx.reply("\n".join(buf))
+
+
+class RoleSelect(discord.ui.Select):
+    def __init__(self, uid: int):
+        self.uid = uid
+        options = [discord.SelectOption(label=r, value=r) for r in ROLE_CHOICES]
+        super().__init__(
+            placeholder="เลือกตำแหน่ง...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.uid:
+            await interaction.response.send_message("เฉพาะผู้สั่งคิวนี้เท่านั้นที่เลือกได้ครับ", ephemeral=True)
+            return
+        chosen = self.values[0]
+        get_meta(self.uid)["role"] = chosen
+        await interaction.response.edit_message(content=f"ตั้งตำแหน่ง: {chosen}", view=None)
+
+
+class RoleSelectView(discord.ui.View):
+    def __init__(self, uid: int):
+        super().__init__(timeout=120)
+        self.add_item(RoleSelect(uid))
 
 
 class ApproveView(discord.ui.View):
@@ -561,12 +694,18 @@ async def cmd_name(ctx: commands.Context, *, value: str):
 
 
 @bot.command(name="role")
-async def cmd_role(ctx: commands.Context, *, value: str):
+async def cmd_role(ctx: commands.Context, *, value: str = ""):
     if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
-    cleaned = clean_discord_text(value, 80)
-    get_meta(ctx.author.id)["role"] = cleaned
-    await ctx.reply(f"ตั้งตำแหน่ง: {cleaned}")
+    if value.strip():
+        cleaned = clean_discord_text(value, 80)
+        get_meta(ctx.author.id)["role"] = cleaned
+        await ctx.reply(f"ตั้งตำแหน่ง: {cleaned}")
+        return
+    await ctx.reply(
+        "เลือกตำแหน่งจากรายการด้านล่าง (หรือพิมพ์ `!role ชื่อตำแหน่ง` เองได้):",
+        view=RoleSelectView(ctx.author.id),
+    )
 
 
 @bot.command(name="approve")
@@ -594,6 +733,68 @@ async def cmd_find(ctx: commands.Context, *, keyword: str):
         return
     lines = [f"#{r[0]} / {r[1]} / {r[2] or '-'} ({r[3] or '-'}) [{r[5]}]" for r in rows]
     await ctx.reply(clean_discord_text("\n".join(lines), 1900))
+
+
+@bot.command(name="name_find")
+async def cmd_name_find(ctx: commands.Context, *, name_query: str):
+    rows = await asyncio.to_thread(search_by_name, name_query, 10)
+    key = clean_discord_text(name_query, 80)
+    if not rows:
+        await ctx.reply(f"ไม่พบข้อมูลของชื่อ: {key}")
+        return
+
+    parts = [f"ข้อมูลทั้งหมดของชื่อ: {key} (พบ {len(rows)} ชุด)"]
+    for bid, topic, spk, role, summary, created_at, img_cnt, links_txt in rows:
+        links_one_line = " | ".join(u.strip() for u in (links_txt or "").splitlines() if u.strip()) or "-"
+        parts.append(
+            f"\n#{bid} / {clean_discord_text(topic or '-', 80)}\n"
+            f"ผู้พูด: {clean_discord_text(spk or '-', 60)} / ตำแหน่ง: {clean_discord_text(role or '-', 60)} / วันที่: {created_at}\n"
+            f"รูป: {img_cnt} / ลิงก์: {clean_discord_text(links_one_line, 240)}\n"
+            f"สรุป: {clean_discord_text(summary or '-', 240)}"
+        )
+    await send_chunked_reply(ctx, "\n".join(parts))
+
+
+@bot.command(name="role_find")
+async def cmd_role_find(ctx: commands.Context, *, role_query: str):
+    rows = await asyncio.to_thread(search_by_role, role_query, 10)
+    key = clean_discord_text(role_query, 80)
+    if not rows:
+        await ctx.reply(f"ไม่พบข้อมูลที่เกี่ยวกับตำแหน่ง: {key}")
+        return
+
+    speakers = sorted({(r[2] or "-").strip() for r in rows if (r[2] or "").strip()})
+    parts = [
+        f"ข้อมูลที่เกี่ยวกับตำแหน่ง: {key} (พบ {len(rows)} ชุด)",
+        f"ผู้พูดที่เกี่ยวข้อง: {', '.join(speakers[:12]) or '-'}",
+    ]
+    for bid, topic, spk, role, summary, created_at, img_cnt, link_cnt in rows:
+        parts.append(
+            f"\n#{bid} / {clean_discord_text(spk or '-', 50)} ({clean_discord_text(role or '-', 50)}) - {clean_discord_text(topic or '-', 70)}\n"
+            f"วันที่: {created_at} / รูป: {img_cnt} / ลิงก์: {link_cnt}\n"
+            f"สรุป: {clean_discord_text(summary or '-', 180)}"
+        )
+    await send_chunked_reply(ctx, "\n".join(parts))
+
+
+@bot.command(name="topic_find")
+async def cmd_topic_find(ctx: commands.Context, *, topic_query: str):
+    rows = await asyncio.to_thread(search_by_topic, topic_query, 10)
+    key = clean_discord_text(topic_query, 80)
+    if not rows:
+        await ctx.reply(f"ไม่พบหัวข้อที่ตรงกับบางส่วนของ: {key}")
+        return
+
+    parts = [f"ค้นหาหัวข้อ (บางส่วนได้): {key} (พบ {len(rows)} ชุด)"]
+    for bid, topic, spk, role, summary, created_at, img_cnt, links_txt in rows:
+        links_one_line = " | ".join(u.strip() for u in (links_txt or "").splitlines() if u.strip()) or "-"
+        parts.append(
+            f"\n#{bid} / {clean_discord_text(topic or '-', 80)}\n"
+            f"ผู้พูด: {clean_discord_text(spk or '-', 60)} / ตำแหน่ง: {clean_discord_text(role or '-', 60)} / วันที่: {created_at}\n"
+            f"รูป: {img_cnt} / ลิงก์: {clean_discord_text(links_one_line, 240)}\n"
+            f"สรุป: {clean_discord_text(summary or '-', 240)}"
+        )
+    await send_chunked_reply(ctx, "\n".join(parts))
 
 
 if __name__ == "__main__":
