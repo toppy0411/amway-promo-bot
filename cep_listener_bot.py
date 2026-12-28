@@ -25,6 +25,7 @@ DB_PATH = os.environ.get("CEP_DB_PATH", "data/cep_archive.db").strip()
 
 MAX_INPUT_CHARS = 35000
 MAX_REF_IMAGES = 4
+URL_RE = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 
 
 def get_data_dir() -> str:
@@ -79,6 +80,16 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cep_batch_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         conn.commit()
 
 
@@ -90,6 +101,7 @@ def save_archive(
     summary: str,
     hooks: str,
     ref_images: list[tuple[str, bytes]],
+    links: list[str],
 ) -> tuple[int, list[str]]:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
@@ -118,6 +130,13 @@ def save_archive(
                     "INSERT INTO cep_batch_images (batch_id, file_path) VALUES (?, ?)",
                     (batch_id, out_path),
                 )
+
+        for url in links:
+            conn.execute(
+                "INSERT INTO cep_batch_links (batch_id, url) VALUES (?, ?)",
+                (batch_id, url),
+            )
+
         conn.commit()
         return batch_id, saved_paths
 
@@ -174,10 +193,12 @@ def generate_cep_package(
     role: str,
     raw_text: str,
     ref_images: list[tuple[str, bytes]],
+    links: list[str],
 ) -> dict:
     client = genai.Client(api_key=GEMINI_API_KEY)
     clipped = (raw_text or "")[:MAX_INPUT_CHARS]
     pil_refs = decode_pil_images(ref_images)
+    links_block = "\n".join(f"- {u}" for u in links) if links else "-"
 
     prompt = f"""
 คุณเป็นผู้ช่วยสรุปคอนเทนต์ CEP ของทีม Amway / Nutrilite โทนทันสมัย อ่านง่าย
@@ -186,6 +207,8 @@ def generate_cep_package(
 ผู้พูด/ชื่อเล่น: {speaker_name or "-"}
 ตำแหน่ง: {role or "-"}
 จำนวนรูปอ้างอิงที่แนบมา: {len(pil_refs)}
+ลิงก์ที่แนบมา:
+{links_block}
 
 เนื้อหาต้นฉบับ:
 {clipped}
@@ -227,10 +250,11 @@ def generate_cep_package(
         if pil_refs
         else ""
     )
+    link_hint = f"Reference links: {', '.join(links[:3])}. " if links else ""
     img_prompt = (
         f"Create a clean vertical social media promo poster for Amway/Nutrilite CEP: '{headline}'. "
         f"Speaker: {speaker_name or '-'} ({role or '-'}). "
-        f"{ref_hint}"
+        f"{ref_hint}{link_hint}"
         f"Modern dark navy, cyan, and gold editorial layout, high contrast, no clutter."
     )
 
@@ -277,6 +301,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 user_queues: dict[int, list[str]] = {}
 user_image_queues: dict[int, list[tuple[str, bytes]]] = {}
+user_link_queues: dict[int, list[str]] = {}
 user_meta: dict[int, dict[str, str]] = {}
 
 
@@ -289,6 +314,17 @@ def is_image_attachment(att: discord.Attachment) -> bool:
     if ctype.startswith("image/"):
         return True
     return os.path.splitext((att.filename or "").lower())[1] in {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def add_links_for_user(uid: int, urls: list[str]) -> int:
+    q = user_link_queues.setdefault(uid, [])
+    added = 0
+    for u in urls:
+        cleaned = u.strip().rstrip(".,;!?")
+        if cleaned and cleaned not in q:
+            q.append(cleaned)
+            added += 1
+    return added
 
 
 class ApproveView(discord.ui.View):
@@ -306,6 +342,7 @@ class ApproveView(discord.ui.View):
         meta = get_meta(self.uid)
         queue = list(user_queues.get(self.uid) or [])
         ref_images = list(user_image_queues.get(self.uid) or [])
+        links = list(user_link_queues.get(self.uid) or [])
 
         topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
         speaker_name = clean_discord_text((meta.get("name") or "").strip(), 80)
@@ -316,6 +353,8 @@ class ApproveView(discord.ui.View):
             bits = [x for x in [topic if topic != "CEP Batch" else "", speaker_name, role] if x]
             if ref_images:
                 bits.append(f"แนบรูปอ้างอิง {len(ref_images)} รูป")
+            if links:
+                bits.append(f"ลิงก์ {len(links)} รายการ")
             raw_parts.append(" / ".join(bits) if bits else topic)
         raw_text = "\n\n---\n\n".join(raw_parts)
 
@@ -327,6 +366,7 @@ class ApproveView(discord.ui.View):
                 role,
                 raw_text,
                 ref_images,
+                links,
             )
             archive_id, _ = await asyncio.to_thread(
                 save_archive,
@@ -337,15 +377,18 @@ class ApproveView(discord.ui.View):
                 pkg["summary"],
                 pkg["hooks"],
                 ref_images,
+                links,
             )
 
             out_ch = bot.get_channel(CEP_OUTPUT_CHANNEL_ID) or await bot.fetch_channel(CEP_OUTPUT_CHANNEL_ID)
+            links_section = "\n".join(f"- {u}" for u in links[:10]) if links else "-"
             message_text = (
                 f"CEP #{archive_id}: {topic}\n"
                 f"ผู้พูด: {speaker_name or '-'} / ตำแหน่ง: {role or '-'}\n"
-                f"รูปต้นฉบับที่เก็บไว้: {len(ref_images)} รูป\n\n"
+                f"รูปต้นฉบับที่เก็บไว้: {len(ref_images)} รูป | ลิงก์ที่เก็บไว้: {len(links)} ลิงก์\n\n"
                 f"สรุป:\n{pkg['summary']}\n\n"
-                f"ฮุคชวนดู 3 ข้อ:\n{pkg['hooks']}"
+                f"ฮุคชวนดู 3 ข้อ:\n{pkg['hooks']}\n\n"
+                f"ลิงก์ที่บันทึก:\n{links_section}"
             )
             await out_ch.send(clean_discord_text(message_text, 1900))
 
@@ -356,6 +399,7 @@ class ApproveView(discord.ui.View):
 
             user_queues[self.uid] = []
             user_image_queues[self.uid] = []
+            user_link_queues[self.uid] = []
             note = " (ข้ามรูปภาพชั่วคราวเพราะโควตา/โหลด)" if pkg["img_error"] else ""
             await interaction.followup.send(
                 clean_discord_text(f"ส่งผลลัพธ์เข้า #cep-output แล้ว (#{archive_id}){note}", 1800)
@@ -372,8 +416,9 @@ class ApproveView(discord.ui.View):
             return
         user_queues[self.uid] = []
         user_image_queues[self.uid] = []
+        user_link_queues[self.uid] = []
         user_meta[self.uid] = {"topic": "CEP Batch", "name": "", "role": ""}
-        await interaction.response.send_message("ล้างคิว รูปภาพ และข้อมูลเรียบร้อยแล้วครับ", ephemeral=True)
+        await interaction.response.send_message("ล้างคิว รูปภาพ ลิงก์ และข้อมูลเรียบร้อยแล้วครับ", ephemeral=True)
 
 
 @bot.event
@@ -386,23 +431,62 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
-    if (
-        message.channel.id == CEP_INBOX_CHANNEL_ID
-        and message.attachments
-        and not message.content.strip().startswith("!")
-    ):
-        imgs = [att for att in message.attachments if is_image_attachment(att)]
-        if imgs:
-            q_img = user_image_queues.setdefault(message.author.id, [])
-            added = 0
-            for att in imgs:
-                data = await att.read()
-                q_img.append((att.filename or "image.png", data))
-                added += 1
-            await message.reply(f"เก็บรูปเข้าคิวรอ Approve แล้ว ({added} รูปใหม่ | รวม {len(q_img)} รูป)")
+    if message.channel.id == CEP_INBOX_CHANNEL_ID and not message.content.strip().startswith("!"):
+        handled = False
+        if message.attachments:
+            imgs = [att for att in message.attachments if is_image_attachment(att)]
+            if imgs:
+                q_img = user_image_queues.setdefault(message.author.id, [])
+                for att in imgs:
+                    data = await att.read()
+                    q_img.append((att.filename or "image.png", data))
+                await message.reply(f"เก็บรูปเข้าคิวรอ Approve แล้ว ({len(imgs)} รูปใหม่ | รวม {len(q_img)} รูป)")
+                handled = True
+
+        urls = URL_RE.findall(message.content or "")
+        if urls:
+            added = add_links_for_user(message.author.id, urls)
+            total = len(user_link_queues.get(message.author.id) or [])
+            await message.reply(f"เก็บลิงก์เข้าคิวรอ Approve แล้ว ({added} ลิงก์ใหม่ | รวม {total} ลิงก์)")
+            handled = True
+
+        if handled:
             return
 
     await bot.process_commands(message)
+
+
+@bot.command(name="link")
+async def cmd_link(ctx: commands.Context, *, url_text: str = ""):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
+        return
+    urls = URL_RE.findall(url_text) or ([url_text.strip()] if url_text.strip() else [])
+    if not urls:
+        await ctx.reply("พิมพ์ลิงก์หลังคำสั่ง `!link` ด้วยครับ เช่น `!link https://...`")
+        return
+    added = add_links_for_user(ctx.author.id, urls)
+    total = len(user_link_queues.get(ctx.author.id) or [])
+    await ctx.reply(f"เก็บลิงก์เข้าคิวแล้ว ({added} ลิงก์ใหม่ | รวม {total} ลิงก์)")
+
+
+@bot.command(name="links")
+async def cmd_links(ctx: commands.Context):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
+        return
+    q = user_link_queues.get(ctx.author.id) or []
+    if not q:
+        await ctx.reply("ยังไม่มีลิงก์ในคิวครับ")
+        return
+    body = "\n".join(f"{i + 1}. {u}" for i, u in enumerate(q[:10]))
+    await ctx.reply(clean_discord_text(f"คิวลิงก์ ({len(q)} รายการ):\n{body}", 1850))
+
+
+@bot.command(name="clearlinks")
+async def cmd_clearlinks(ctx: commands.Context):
+    if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
+        return
+    user_link_queues[ctx.author.id] = []
+    await ctx.reply("ล้างคิวลิงก์เรียบร้อยแล้วครับ")
 
 
 @bot.command(name="img")
@@ -434,6 +518,9 @@ async def cmd_add(ctx: commands.Context, *, text: str = ""):
     if ctx.channel.id != CEP_INBOX_CHANNEL_ID:
         return
     chunks = []
+    urls = URL_RE.findall(text)
+    if urls:
+        add_links_for_user(ctx.author.id, urls)
     if text.strip():
         chunks.append(text.strip())
     imgs_added = 0
@@ -445,13 +532,14 @@ async def cmd_add(ctx: commands.Context, *, text: str = ""):
         else:
             data = await att.read()
             chunks.append(data.decode("utf-8", errors="ignore"))
-    if not chunks and imgs_added == 0:
-        await ctx.reply("แนบไฟล์ .txt, รูปภาพ หรือพิมพ์ข้อความหลัง !add ด้วยครับ")
+    if not chunks and imgs_added == 0 and not urls:
+        await ctx.reply("แนบไฟล์ .txt, รูปภาพ, ลิงก์ หรือพิมพ์ข้อความหลัง !add ด้วยครับ")
         return
     q = user_queues.setdefault(ctx.author.id, [])
     q.extend(chunks)
     img_count = len(user_image_queues.get(ctx.author.id) or [])
-    await ctx.reply(f"รับเข้าคิวแล้ว (ข้อความ {len(q)} รายการ | รูป {img_count} รูป)")
+    link_count = len(user_link_queues.get(ctx.author.id) or [])
+    await ctx.reply(f"รับเข้าคิวแล้ว (ข้อความ {len(q)} | รูป {img_count} | ลิงก์ {link_count})")
 
 
 @bot.command(name="topic")
@@ -488,11 +576,13 @@ async def cmd_approve(ctx: commands.Context):
     meta = get_meta(ctx.author.id)
     count = len(user_queues.get(ctx.author.id) or [])
     img_count = len(user_image_queues.get(ctx.author.id) or [])
+    link_count = len(user_link_queues.get(ctx.author.id) or [])
     topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
     name = clean_discord_text((meta.get("name") or "").strip() or "-", 80)
     role = clean_discord_text((meta.get("role") or "").strip() or "-", 80)
-    img_note = "ไม่มีรูปก็กดได้" if img_count == 0 else f"มีรูป {img_count} รูป"
-    summary_line = f"{topic} / {name} ({role}) - คิว {count} รายการ | {img_note}"
+    summary_line = (
+        f"{topic} / {name} ({role}) - คิว {count} | รูป {img_count} | ลิงก์ {link_count} (กด Approve ได้เลย)"
+    )
     await ctx.reply(clean_discord_text(summary_line, 1800), view=ApproveView(ctx.author.id))
 
 
