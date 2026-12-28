@@ -3,7 +3,7 @@ name: Amway CEP to Discord
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 2 * * 1,4" # ทุกวันจันทร์และพฤหัสบดี เวลา 09:00 น. (UTC+7)
+    - cron: "0 13 5 * *" # ทุกวันที่ 5 ของเดือน เวลา 20:00 น. (UTC+7)
 
 jobs:
   run-cep-bot:
