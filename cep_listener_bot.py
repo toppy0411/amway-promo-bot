@@ -263,7 +263,7 @@ class ApproveBatchView(discord.ui.View):
 
             queues[self.channel_id] = BatchQueue()
             await interaction.followup.send(
-                f"เสร็จสิ้นชุด **{topic}** แล้ว ส่งไปที่ห้องผลลัพธ์เรียบร้อย พร้อมรับเท็กซ์ชุดใหม่ด้วย `!add`"
+                f"เสร็จสิ้นชุด **{topic}** แล้ว ส่งไปที่ห้องผลลัพธ์เรียบร้อย พร้อมรับเท็กซ์ชุดใหม่"
             )
         except Exception as e:
             q.processing = False
@@ -340,7 +340,7 @@ async def on_message(message: discord.Message):
             await message.reply("ใส่ข้อความต่อท้าย `!add`, แนบ `.txt` หรือ Reply ข้อความเท็กซ์ครับ")
             return
         q.texts.append(text)
-        await message.reply(f"รับเท็กซ์เข้าคิวแล้ว (รวม **{len(q.texts)}** ชุดในห้องรับเท็กซ์)")
+        await message.reply(f"รับเท็กซ์เข้าคิวแล้ว (รวม **{len(q.texts)}** ชุด | หัวข้อปัจจุบัน: `{q.topic}`)")
         return
 
     if content.startswith("!batch"):
@@ -348,25 +348,40 @@ async def on_message(message: discord.Message):
             await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
             return
         raw_meta = content.removeprefix("!batch").strip()
+        if not raw_meta:
+            await message.reply("ใส่หัวข้อหลัง `!batch` เช่น `!batch หัวข้อ | ชื่อเล่น:ตำแหน่ง`")
+            return
         parts = [p.strip() for p in raw_meta.split("|", 1)]
-        q.topic = parts[0] or "CEP Batch"
-        speakers = []
-        if len(parts) == 2:
+        if parts[0]:
+            q.topic = parts[0]
+        if len(parts) == 2 and parts[1]:
+            speakers = []
             for entry in parts[1].split(","):
                 if ":" in entry:
                     nick, role = entry.split(":", 1)
                     speakers.append({"nickname": nick.strip(), "role": role.strip()})
                 elif entry.strip():
                     speakers.append({"nickname": entry.strip(), "role": ""})
-        q.speakers = speakers
+            q.speakers = speakers
 
+        await message.reply(
+            f"ตั้งค่า Batch แล้ว: **{q.topic}** | ผู้พูด: **{format_speakers(q.speakers)}** "
+            f"(เท็กซ์ในคิวตอนนี้: **{len(q.texts)}** ชุด — พิมพ์ `!approve` เมื่อพร้อม)"
+        )
+        return
+
+    if content.startswith("!approve"):
+        if q.processing:
+            await message.reply("กำลังประมวลผลชุดก่อนหน้าอยู่ครับ")
+            return
         if not q.texts:
             await message.reply("ยังไม่มีเท็กซ์ในคิว ให้ส่ง `!add <เท็กซ์>` อย่างน้อย 1 ครั้งก่อนครับ")
             return
 
         view = ApproveBatchView(message.channel.id, message)
         await message.reply(
-            f"พร้อมประมวลผล **{q.topic}** (จำนวน **{len(q.texts)}** เท็กซ์) กดปุ่มเพื่อยืนยัน:",
+            f"พร้อมประมวลผล **{q.topic}** | ผู้พูด: **{format_speakers(q.speakers)}** "
+            f"(จำนวน **{len(q.texts)}** เท็กซ์) กดปุ่มเพื่อยืนยัน:",
             view=view,
         )
 
