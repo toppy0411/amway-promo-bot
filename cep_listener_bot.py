@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from typing import Optional
 
 import discord
@@ -101,11 +102,9 @@ def call_gemini_with_retry(fn, retries: int = 3, base_delay: float = 2.0):
             is_retryable = ("503" in msg) or ("UNAVAILABLE" in msg) or ("429" in msg)
             if not is_retryable or attempt == retries - 1:
                 raise
-            time_to_sleep = base_delay * (2**attempt)
-            print(f"[Gemini retry {attempt + 1}/{retries}] {msg[:200]} -> sleep {time_to_sleep}s")
-            import time
-
-            time.sleep(time_to_sleep)
+            sleep_s = base_delay * (2**attempt)
+            print(f"[Gemini retry {attempt + 1}/{retries}] {msg[:200]} -> sleep {sleep_s}s")
+            time.sleep(sleep_s)
     raise last_err
 
 
@@ -229,6 +228,15 @@ def get_meta(uid: int) -> dict[str, str]:
     return user_meta.setdefault(uid, {"topic": "CEP Batch", "name": "", "role": ""})
 
 
+def has_any_input(uid: int) -> bool:
+    meta = get_meta(uid)
+    queue = user_queues.get(uid) or []
+    has_topic = bool((meta.get("topic") or "").strip()) and (meta.get("topic") != "CEP Batch")
+    has_name = bool((meta.get("name") or "").strip())
+    has_role = bool((meta.get("role") or "").strip())
+    return bool(queue or has_topic or has_name or has_role)
+
+
 class ApproveView(discord.ui.View):
     def __init__(self, uid: int):
         super().__init__(timeout=300)
@@ -240,28 +248,33 @@ class ApproveView(discord.ui.View):
             await interaction.response.send_message("เฉพาะผู้สั่งคิวนี้เท่านั้นที่กดได้ครับ", ephemeral=True)
             return
 
-        queue = user_queues.get(self.uid) or []
-        if not queue:
-            await interaction.response.send_message("คิวว่าง ไม่มีข้อมูลให้ประมวลผลครับ", ephemeral=True)
-            return
-
         await interaction.response.defer(thinking=True)
         meta = get_meta(self.uid)
-        raw_text = "\n\n---\n\n".join(queue)
+        queue = user_queues.get(self.uid) or []
+
+        topic = (meta.get("topic") or "").strip() or "CEP Batch"
+        speaker_name = (meta.get("name") or "").strip()
+        role = (meta.get("role") or "").strip()
+
+        raw_parts = list(queue)
+        if not raw_parts:
+            bits = [x for x in [topic if topic != "CEP Batch" else "", speaker_name, role] if x]
+            raw_parts.append(" | ".join(bits) if bits else topic)
+        raw_text = "\n\n---\n\n".join(raw_parts)
 
         try:
             pkg = await asyncio.to_thread(
                 generate_cep_package,
-                meta.get("topic", "CEP Batch"),
-                meta.get("name", ""),
-                meta.get("role", ""),
+                topic,
+                speaker_name,
+                role,
                 raw_text,
             )
             archive_id = await asyncio.to_thread(
                 save_archive,
-                meta.get("topic", "CEP Batch"),
-                meta.get("name", ""),
-                meta.get("role", ""),
+                topic,
+                speaker_name,
+                role,
                 raw_text,
                 pkg["summary"],
                 pkg["hooks"],
@@ -269,14 +282,14 @@ class ApproveView(discord.ui.View):
 
             out_ch = bot.get_channel(CEP_OUTPUT_CHANNEL_ID) or await bot.fetch_channel(CEP_OUTPUT_CHANNEL_ID)
             header = (
-                f"**CEP #{archive_id}: {meta.get('topic', 'CEP Batch')}**\n"
-                f"ผู้พูด: `{meta.get('name') or '-'}` | ตำแหน่ง: `{meta.get('role') or '-'}`\n\n"
+                f"**CEP #{archive_id}: {topic}**\n"
+                f"ผู้พูด: `{speaker_name or '-'}` | ตำแหน่ง: `{role or '-'}`\n\n"
                 f"**สรุป:**\n{pkg['summary']}\n\n"
                 f"**ฮุคชวนดู 3 ข้อ:**\n{pkg['hooks']}"
             )
             await out_ch.send(truncate_text(header, 1950))
 
-            slug = slugify(meta.get("topic", "cep"))
+            slug = slugify(topic)
             files = [discord.File(io.BytesIO(pkg["slide_html"].encode("utf-8")), filename=f"{slug}_slides.html")]
             if pkg["poster_bytes"]:
                 files.insert(0, discord.File(io.BytesIO(pkg["poster_bytes"]), filename=f"{slug}_poster.png"))
@@ -296,7 +309,8 @@ class ApproveView(discord.ui.View):
             await interaction.response.send_message("เฉพาะผู้สั่งคิวนี้เท่านั้นที่กดได้ครับ", ephemeral=True)
             return
         user_queues[self.uid] = []
-        await interaction.response.send_message("ล้างคิวเรียบร้อยแล้วครับ", ephemeral=True)
+        user_meta[self.uid] = {"topic": "CEP Batch", "name": "", "role": ""}
+        await interaction.response.send_message("ล้างคิวและข้อมูลเรียบร้อยแล้วครับ", ephemeral=True)
 
 
 @bot.event
@@ -353,7 +367,11 @@ async def cmd_approve(ctx: commands.Context):
         return
     meta = get_meta(ctx.author.id)
     count = len(user_queues.get(ctx.author.id) or [])
-    summary_line = f"**{meta.get('topic', 'CEP Batch')}** | `{meta.get('name') or '-'}` ({meta.get('role') or '-'}) — คิว `{count}` รายการ"
+    topic = (meta.get("topic") or "").strip() or "CEP Batch"
+    name = (meta.get("name") or "").strip() or "-"
+    role = (meta.get("role") or "").strip() or "-"
+    mode_note = " (พร้อมประมวลผล)" if has_any_input(ctx.author.id) else " (โหมดค่าเริ่มต้น — กด Approve ได้เลย)"
+    summary_line = f"**{topic}** | `{name}` ({role}) — คิว `{count}` รายการ{mode_note}"
     await ctx.reply(truncate_text(summary_line, 1800), view=ApproveView(ctx.author.id))
 
 
