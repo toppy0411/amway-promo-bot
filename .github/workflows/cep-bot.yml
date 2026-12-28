@@ -25,6 +25,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CEP_WEBHOOK_URL: ${{ secrets.CEP_WEBHOOK_URL }}
           GMAIL_TOKEN_JSON: ${{ secrets.GMAIL_TOKEN_JSON }}
-          CEP_COOKIE: ${{ secrets.CEP_COOKIE }}
-          CEP_ATTACH_FILES: "assets/cep_promo_1.png,assets/cep_promo_2.png"
+          CEP_QUERY: 'label:CEP "CEP6912_8405"'
+          CEP_MANIFEST_PATH: "assets/cep_manifest.json"
+          CEP_STATE_PATH: "state/sent_cep.json"
         run: python cep_bot.py
