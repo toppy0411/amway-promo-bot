@@ -26,9 +26,9 @@ MAX_INPUT_CHARS = 35000
 
 
 def clean_discord_text(text: str, limit: int = 1800) -> str:
-    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text or "")
-    cleaned = cleaned.replace(":-|", " — ").replace("`", "'")
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u200b-\u200f\ufeff]", "", text or "")
+    cleaned = cleaned.replace(":-|", " - ").replace("`", "'").replace("\t", " ")
+    cleaned = re.sub(r" {2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     if len(cleaned) <= limit:
         return cleaned
@@ -115,8 +115,8 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
     clipped = (raw_text or "")[:MAX_INPUT_CHARS]
 
     prompt = f"""
-คุณเป็นผู้ช่วยสรุปคอนเทนต์ CEP ของทีม Amway / Nutrilite โทนทันสมัย อ่านง่าย เหมาะกับ Gen Z
-ใช้ภาษาไทยล้วนเท่านั้น ห้ามปนภาษาอื่นหรือสัญลักษณ์ตาราง ASCII เช่น :-|
+คุณเป็นผู้ช่วยสรุปคอนเทนต์ CEP ของทีม Amway / Nutrilite โทนทันสมัย อ่านง่าย
+ใช้ภาษาไทยล้วนเท่านั้น ห้ามปนภาษาอื่นหรือสัญลักษณ์ตาราง ASCII เช่น :-| และห้ามเว้นวรรคยาวซ้อนกัน
 หัวข้อ: {topic or "CEP Batch"}
 ผู้พูด/ชื่อเล่น: {speaker_name or "-"}
 ตำแหน่ง: {role or "-"}
@@ -126,8 +126,8 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
 
 ตอบเป็น JSON เท่านั้น (ไม่ต้องมี ```json) โดยมีคีย์ดังนี้:
 {{
-  "summary": "สรุปประเด็นสำคัญเป็นข้อๆ กระชับไม่เกิน 1,200 ตัวอักษร",
-  "hooks": ["ฮุคชวนกดดูข้อ 1", "ฮุคชวนกดดูข้อ 2", "ฮุคชวนกดดูข้อ 3"],
+  "summary": "สรุปประเด็นสำคัญเป็นข้อๆ สั้น กระชับ ไม่เกิน 900 ตัวอักษร",
+  "hooks": ["ฮุคข้อ 1", "ฮุคข้อ 2", "ฮุคข้อ 3"],
   "slide_title": "หัวข้อสไลด์",
   "slide_bullets": ["จุดที่ 1", "จุดที่ 2", "จุดที่ 3", "จุดที่ 4"]
 }}
@@ -144,8 +144,12 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
         data = json.loads(raw_out)
     except Exception:
         data = {
-            "summary": raw_out[:1200] or "สรุปไม่สำเร็จ",
-            "hooks": ["เปิดคลิปนี้ก่อนตัดสินใจ", "สรุปจุดสำคัญที่หลายคนพลาด", "เก็บคีย์นี้ไปใช้ต่อได้ทันที"],
+            "summary": raw_out[:900] or "สรุปไม่สำเร็จ",
+            "hooks": [
+                "เปิดคลิปนี้ก่อนตัดสินใจ",
+                "สรุปจุดสำคัญที่หลายคนพลาด",
+                "เก็บคีย์นี้ไปใช้ต่อได้ทันที",
+            ],
             "slide_title": topic or "CEP Summary",
             "slide_bullets": [line.strip("-• ") for line in raw_out.splitlines() if line.strip()][:4]
             or ["ดูรายละเอียดในสรุป"],
@@ -182,8 +186,13 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
         print(f"[Poster skipped] {img_error}")
 
     slide_title = clean_discord_text(str(data.get("slide_title") or topic), 120)
-    bullets_html = "".join(f"<li>{clean_discord_text(str(b), 240)}</li>" for b in (data.get("slide_bullets") or []))
-    hooks_html = "".join(f"<li>{clean_discord_text(str(h), 240)}</li>" for h in (data.get("hooks") or []))
+    bullets_raw = [clean_discord_text(str(b), 200) for b in (data.get("slide_bullets") or []) if str(b).strip()]
+    hooks_raw = [clean_discord_text(str(h), 200) for h in (data.get("hooks") or []) if str(h).strip()]
+    if not hooks_raw:
+        hooks_raw = ["เปิดคลิปนี้ก่อนตัดสินใจ", "สรุปจุดสำคัญที่หลายคนพลาด", "เก็บคีย์นี้ไปใช้ต่อได้ทันที"]
+
+    bullets_html = "".join(f"<li>{b}</li>" for b in (bullets_raw or ["ดูรายละเอียดในสรุป"]))
+    hooks_html = "".join(f"<li>{h}</li>" for h in hooks_raw)
     slide_html = f"""<!doctype html>
 <html lang="th">
 <head>
@@ -210,11 +219,11 @@ def generate_cep_package(topic: str, speaker_name: str, role: str, raw_text: str
 </html>
 """
 
-    hooks_list = data.get("hooks") or []
-    hooks_text = "\n".join(f"{i + 1}. {clean_discord_text(str(h), 260)}" for i, h in enumerate(hooks_list))
+    summary_clean = clean_discord_text(str(data.get("summary") or ""), 1200) or "ไม่มีสรุปเพิ่มเติม"
+    hooks_text = "\n".join(f"{i + 1}. {h}" for i, h in enumerate(hooks_raw[:3]))
     return {
-        "summary": clean_discord_text(str(data.get("summary", "")), 1600),
-        "hooks": clean_discord_text(hooks_text, 950),
+        "summary": summary_clean,
+        "hooks": hooks_text,
         "poster_bytes": poster_bytes,
         "img_error": img_error,
         "slide_html": slide_html,
@@ -264,7 +273,7 @@ class ApproveView(discord.ui.View):
         raw_parts = list(queue)
         if not raw_parts:
             bits = [x for x in [topic if topic != "CEP Batch" else "", speaker_name, role] if x]
-            raw_parts.append(" | ".join(bits) if bits else topic)
+            raw_parts.append(" / ".join(bits) if bits else topic)
         raw_text = "\n\n---\n\n".join(raw_parts)
 
         try:
@@ -286,22 +295,13 @@ class ApproveView(discord.ui.View):
             )
 
             out_ch = bot.get_channel(CEP_OUTPUT_CHANNEL_ID) or await bot.fetch_channel(CEP_OUTPUT_CHANNEL_ID)
-            embed = discord.Embed(
-                title=clean_discord_text(f"CEP #{archive_id}: {topic}", 240),
-                description=clean_discord_text(pkg["summary"], 1800) or "-",
-                color=0x1E88E5,
+            message_text = (
+                f"CEP #{archive_id}: {topic}\n"
+                f"ผู้พูด: {speaker_name or '-'} / ตำแหน่ง: {role or '-'}\n\n"
+                f"สรุป:\n{pkg['summary']}\n\n"
+                f"ฮุคชวนดู 3 ข้อ:\n{pkg['hooks']}"
             )
-            embed.add_field(
-                name="ผู้พูด / ตำแหน่ง",
-                value=clean_discord_text(f"{speaker_name or '-'} | {role or '-'}", 256) or "-",
-                inline=False,
-            )
-            embed.add_field(
-                name="ฮุคชวนดู 3 ข้อ",
-                value=clean_discord_text(pkg["hooks"], 1000) or "-",
-                inline=False,
-            )
-            await out_ch.send(embed=embed)
+            await out_ch.send(clean_discord_text(message_text, 1900))
 
             slug = slugify(topic)
             files = [discord.File(io.BytesIO(pkg["slide_html"].encode("utf-8")), filename=f"{slug}_slides.html")]
@@ -387,8 +387,8 @@ async def cmd_approve(ctx: commands.Context):
     topic = clean_discord_text((meta.get("topic") or "").strip() or "CEP Batch", 120)
     name = clean_discord_text((meta.get("name") or "").strip() or "-", 80)
     role = clean_discord_text((meta.get("role") or "").strip() or "-", 80)
-    mode_note = " (พร้อมประมวลผล)" if has_any_input(ctx.author.id) else " (โหมดค่าเริ่มต้น — กด Approve ได้เลย)"
-    summary_line = f"{topic} | {name} ({role}) — คิว {count} รายการ{mode_note}"
+    mode_note = " (พร้อมประมวลผล)" if has_any_input(ctx.author.id) else " (โหมดค่าเริ่มต้น - กด Approve ได้เลย)"
+    summary_line = f"{topic} / {name} ({role}) - คิว {count} รายการ{mode_note}"
     await ctx.reply(clean_discord_text(summary_line, 1800), view=ApproveView(ctx.author.id))
 
 
@@ -398,7 +398,7 @@ async def cmd_find(ctx: commands.Context, *, keyword: str):
     if not rows:
         await ctx.reply(f"ไม่พบประวัติที่ตรงกับ {clean_discord_text(keyword, 80)}")
         return
-    lines = [f"#{r[0]} | {r[1]} | {r[2] or '-'} ({r[3] or '-'}) [{r[5]}]" for r in rows]
+    lines = [f"#{r[0]} / {r[1]} / {r[2] or '-'} ({r[3] or '-'}) [{r[5]}]" for r in rows]
     await ctx.reply(clean_discord_text("\n".join(lines), 1900))
 
 
